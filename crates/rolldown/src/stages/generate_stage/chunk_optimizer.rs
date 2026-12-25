@@ -1965,6 +1965,13 @@ impl GenerateStage<'_> {
     if self.options.is_strict_execution_order_enabled() {
       return true;
     }
+    // Without a third live chunk, no chunk has two imports whose order could change. Then skip the
+    // prediction of the import edges, which visits every statement of the build.
+    if chunk_graph.chunk_table.indices().all(|chunk_idx| {
+      chunk_idx == host || chunk_idx == runtime_chunk_idx || !chunk_graph.chunk_is_live(chunk_idx)
+    }) {
+      return true;
+    }
     let host_moves_first = matches!(chunk_graph.chunk_table[host].kind, ChunkKind::Common);
     let import_edges = &*import_edges.get_or_insert_with(|| {
       self.predicted_static_import_edges(chunk_graph, used_symbol_refs_builder)
