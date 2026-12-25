@@ -201,6 +201,11 @@ impl<Fs: FileSystem> Resolver<Fs> {
   }
 
   fn cached_package_json(&self, oxc_pkg_json: &OxcPackageJson) -> Arc<PackageJson> {
+    // Every resolved import comes here, and nearly all find their package. `entry` would take the
+    // exclusive lock for each.
+    if let Some(cached) = self.package_json_cache.get(&oxc_pkg_json.realpath) {
+      return Arc::clone(cached.value());
+    }
     Arc::clone(
       self
         .package_json_cache
