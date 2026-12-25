@@ -470,8 +470,7 @@ Rust keeps the JS functions of the bundler options only while their owner is ope
 | `BindingDevEngine` (`dev()`)    | At the end of the first `close()`. A repeated `DevEngine::close` returns at once. This is also true inside a `closeBundle` hook of the first close. So each `close()` call takes a hold on the `SharedJsCallbackRelease` of the engine. The release waits for the last hold.                                                                                                                                                                               |
 
 - The group keeps weak references to the slots. So it does not keep a callback alive after its options are gone.
-- When a call starts before the release, the call keeps its own clone and ends normally. `onLog` still uses `invoke_eager`, which queues the JS call before it returns (rolldown/rolldown#11374).
-  - The warnings of a build are sent as one batch (`OnLog::call_in_order`): the binding queues many calls at once, because waiting for each call costs two thread switches per warning. It keeps up to two times `QUEUED_LOGS_LEN` calls in the queue, so that JS still has some while `emit_warnings` renders the next ones in parallel. The limit is there because each queued call holds its rendered message. Each warning is still a JS call of its own, so microtasks run between two calls. With emnapi they wouldn't, so the wasm binding waits for each call. When a handler throws, later calls of the batch are already queued, so the TypeScript `onLog` adapter skips them.
+- When a call starts before the release, the call keeps its own clone and ends normally. `onLog` still uses `invoke_eager`, which queues the JS call before it returns (rolldown/rolldown#11374). [Build warnings](#build-warnings) rely on that.
 - A call after the release gives an error with the message "A JS function of the bundler options was called after the bundle closed." A call of `watch.onInvalidate` after the release does nothing.
   - Example: a plugin keeps `this`, the options have an `external` function, and JS keeps an event result of a watcher. The event result keeps the plugin driver. After the watcher closes, the plugin calls `this.resolve()`. Then `this.resolve()` rejects, and the `cause` of its error has the release message.
   - Without an event result, the same call fails before it gets to the option function, because the watcher close drops the plugin driver. `bundle.close()` and a dev engine close drop it too.
@@ -502,6 +501,18 @@ Rust keeps the JS functions of the bundler options only while their owner is ope
   - a second dev engine close while `closeBundle` runs,
   - the error of a kept plugin context after the close.
 - `packages/rolldown/tests/watch/watch.test.ts`: a rebuild after an event result close, a watcher close while an event result close runs `closeBundle`, and the error after the release.
+
+## Build warnings
+
+`emit_warnings` (`crates/rolldown/src/utils/emit_warnings.rs`) renders the warnings of a build and sends them to `onLog`. There can be thousands of them: a React app with 15,000 modules has 11,020, one for each `"use client"` directive in its libraries. Rendering them one after the other and waiting for each call, which costs two thread switches, took 44% of the build time of that app. Two things avoid that:
+
+- **Many calls are queued at once** (`OnLog::call_in_order`, `normalize_on_log_option` in the binding). The queue holds up to two times `QUEUED_LOGS_LEN` calls, so that JavaScript still has some while the next ones are rendered. The limit is there because each queued call holds its rendered message. On 4 cores, this took 22% off the build time of the app, and 37% off a build of 1,003 modules with 2,005 warnings.
+- **Several threads render** `RENDER_BATCH_LEN` warnings at a time. They share a `DiagnosticRenderer` (`crates/rolldown_error/src/build_diagnostic/diagnostic.rs`), which indexes each source file only once, no matter how many warnings it has (rolldown/rolldown#9748). This took off another 20% and 16%.
+
+A handler can't tell the difference:
+
+- Each warning is still a JS call of its own, in the same order, and microtasks run between two calls. With emnapi they wouldn't, so the wasm binding waits for each call.
+- A handler that throws gets no more warnings. Later calls of the batch are already queued then, so the TypeScript `onLog` adapter skips them.
 
 ## Synchronous hook returns
 

@@ -537,6 +537,8 @@ impl LinkStage<'_> {
   /// The links can be written in parallel: nothing is linked before this pass, each import binding
   /// belongs to its own module, and a target is never an import that links further. So no write can
   /// see or replace another one, and a later serial `link` finds the same roots in any order.
+  ///
+  /// See internal-docs/linking/parallel-passes/implementation.md.
   fn match_direct_imports(&mut self) -> Vec<Vec<Option<DirectMatch>>> {
     let (modules, metas, options) = (&self.module_table.modules, &self.metas, self.options);
     // `SymbolRefDb::link` also moves JSX flags to the target, which another module can own.
@@ -2304,6 +2306,9 @@ enum DirectMatch {
 /// Resolves the common imports the way `match_import_with_export` does, but without writing link
 /// state, so that modules can be processed in parallel. Returns `None` for everything else: missing
 /// and ambiguous exports, cycles, dynamic fallbacks, and records that lazy barrel skipped.
+///
+/// When a rule changes in `match_import_with_export`, change it here too, or return `None` for the
+/// imports that it affects.
 fn match_direct_import<'a>(
   modules: &'a IndexModules,
   metas: &LinkingMetadataVec,
@@ -2897,6 +2902,7 @@ impl BindImportsAndExportsContext<'_> {
     }
   }
 
+  /// Most imports don't get here, because [`match_direct_import`] resolves them by the same rules.
   fn match_import_with_export(
     &mut self,
     ctx: &mut MatchingContext,

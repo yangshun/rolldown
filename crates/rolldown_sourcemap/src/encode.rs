@@ -20,6 +20,8 @@ const MAPPINGS_START: &str = "\"mappings\":\"";
 /// The map of a large chunk holds megabytes of `sourcesContent` and millions of mappings, and is
 /// often the only large map of the build. So both are encoded in ranges on the rayon pool. Each
 /// range is encoded as a small map of its own, so oxc stays the only encoder.
+///
+/// See internal-docs/sourcemap-chain/implementation.md ("Large chunks").
 pub fn sourcemap_to_json_string(map: &SourceMap<'_>) -> String {
   let token_count = map.get_tokens().len();
   let content_bytes = map.get_source_contents().flatten().map(str::len).sum::<usize>();

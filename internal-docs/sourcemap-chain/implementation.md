@@ -24,7 +24,7 @@ A saved transform context reads the chain through a weak reference. The driver t
 
 ## Large chunks
 
-A build often has one large chunk, whose map covers every module. These steps handle that map as a whole, so they split it into fixed ranges and run them on the rayon pool. Small maps stay on the calling thread.
+A build often has one large chunk, whose map covers every module. These steps handle that map as a whole, and on one thread they keep the rest of the build waiting. So they split it into fixed ranges and run them on the rayon pool. Small maps stay on the calling thread. On 4 cores, this takes 8% off a build of ten copies of three.js with source maps, and 5% off one of all exports of 21 packages.
 
 - `collapse_two_sourcemaps_owned` (`crates/rolldown_sourcemap/src/collapse_owned.rs`) chains the minifier's map onto the chunk's map. It rewrites the minifier's token buffer in place. A range cannot know if its first misses end a mapped segment of the range before it, so `join_ranges` decides that afterwards. Names get their ids from a serial pass over the referenced names, in token order.
 - `sourcemap_to_json_string` (`crates/rolldown_sourcemap/src/encode.rs`) returns what oxc's `to_json_string` returns. It gives oxc each range of mappings and `sourcesContent` as a small map, and joins the results.

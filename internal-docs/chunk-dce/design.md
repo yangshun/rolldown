@@ -4,6 +4,8 @@
 
 By default (`minify: 'dce-only'`), Rolldown runs oxc's minifier in its tree-shake mode on the text of every finished chunk. This finds dead code that Rolldown's own tree shaking can't see, because that works on whole statements of modules: branches that a constant of another module decides, calls of functions that turned out to be empty, variables whose last use is gone. The pass parses the chunk, optimizes it and prints it again. For one large chunk this was the longest step of the build that ran on one thread. So large chunks are cut into segments that are processed in parallel. [implementation.md](./implementation.md) describes how.
 
+On 4 cores, this takes 30% off the build time of three.js, 44% off ten copies of it, 40% off all exports of 21 packages, and 20% off a React app with 15,000 modules. Apps that are split into small chunks take as long as before, and the peak memory is the same.
+
 ## Design principles / Goals
 
 1. **The serial pass is the reference.** That is `EcmaCompiler::dce_or_minify` on the whole chunk. The code and the mappings of nearly all real chunks are the same byte for byte. In rare cases, a little dead code is left or a little more is removed, see [Accepted differences](#accepted-differences). Both outputs behave the same as long as the assumptions of the minifier hold, for example that no code reads a binding before it is initialized.

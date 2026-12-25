@@ -19,6 +19,8 @@ const TOKENS_PER_TASK: usize = 16 * 1024;
 /// This runs once per minified chunk, on a map that covers the whole chunk. `second_map`'s token
 /// buffer is rewritten in place, one range of tokens per task: a traced map never has more tokens
 /// than the map it traces. The result equals `collapse_sourcemaps(&[&origin_map, &second_map])`.
+///
+/// See internal-docs/sourcemap-chain/implementation.md ("Large chunks").
 pub fn collapse_two_sourcemaps_owned(origin_map: SourceMap, second_map: SourceMap) -> SourceMap {
   let mut origin = origin_map.into_parts();
   let mut second = second_map.into_parts();

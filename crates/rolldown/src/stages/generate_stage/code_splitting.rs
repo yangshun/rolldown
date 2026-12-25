@@ -383,6 +383,7 @@ impl GenerateStage<'_> {
     }
   }
 
+  /// See internal-docs/code-splitting/implementation.md#lazy-module-initialization-order.
   #[expect(clippy::too_many_lines)]
   pub fn ensure_lazy_module_initialization_order(&self, chunk_graph: &mut ChunkGraph) {
     if self.options.is_strict_execution_order_enabled() {

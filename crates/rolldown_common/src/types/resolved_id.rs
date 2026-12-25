@@ -103,7 +103,8 @@ impl ResolvedId {
   /// store differs between machines. A `node_modules` in a parent directory of the cwd, like the
   /// root of a monorepo, keeps the full path, since that path is the same on every machine.
   ///
-  /// `stable_id` is the stable id of [`Self::id`] for the same cwd.
+  /// `stable_id` is the stable id of [`Self::id`] for the same cwd, which saves computing most paths
+  /// again. See internal-docs/module-id/implementation.md.
   pub fn output_debug_id(&self, cwd: impl AsRef<Path>, stable_id: &StableModuleId) -> String {
     self.format_debug_id(|path| {
       // For a path with no suffix, the stable id is this relative path.

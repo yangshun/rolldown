@@ -83,6 +83,7 @@ impl LinkStage<'_> {
     let uncertain_inline_importees = self.collect_dynamic_import_usages(prune_inline_exports);
 
     // Each module only changes its own metadata and statements.
+    // See internal-docs/linking/parallel-passes/implementation.md.
     let create_exports =
       |((module, meta), stmt_infos): ((&Module, &mut LinkingMetadata), &mut StmtInfos)| {
         let ecma_module = module.as_normal()?;

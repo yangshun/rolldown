@@ -15,7 +15,9 @@ use crate::utils::external_import_interop::{import_record_needs_interop, specifi
 
 use super::LinkStage;
 
-/// What `patch_module_dependencies` changes in the metadata of one module.
+/// What `patch_module_dependencies` changes in the metadata of one module. Other modules read this
+/// metadata, so the changes are collected before any is written.
+/// See internal-docs/linking/parallel-passes/implementation.md.
 struct DependencyPatch {
   /// Added to `LinkingMetadata::dependencies`.
   dependencies: FxIndexSet<ModuleIdx>,

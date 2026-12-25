@@ -410,6 +410,7 @@ fn normalize_create_js_module_options_option(
 
 /// How many logs to queue for the JS thread at once. It has up to two such batches, so that it can
 /// go on with the second one while Rust renders the next. Each log holds its rendered message.
+/// See internal-docs/bundler-data-lifecycle/implementation.md ("Build warnings").
 const QUEUED_LOGS_LEN: usize = 512;
 
 fn normalize_on_log_option(

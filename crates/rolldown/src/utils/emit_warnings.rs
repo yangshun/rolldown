@@ -102,6 +102,8 @@ const RENDER_BATCH_LEN: usize = 256;
 /// Respects `log_level: Silent` and `options.checks`, renders the warnings in parallel but indexes
 /// each source file only once (#9748), and dispatches in order so a handler that throws to abort
 /// the build stops at the first failure without invoking later handlers.
+///
+/// See internal-docs/bundler-data-lifecycle/implementation.md ("Build warnings").
 pub async fn emit_warnings(
   warnings: &[BuildDiagnostic],
   options: &NormalizedBundlerOptions,
