@@ -29,7 +29,7 @@ use rolldown_error::BuildResult;
 use rolldown_std_utils::PathBufExt as _;
 use rolldown_utils::{
   BitSet, IndexBitSet, commondir,
-  index_vec_ext::IndexVecRefExt,
+  index_vec_ext::{IndexVecExt, IndexVecRefExt},
   indexmap::FxIndexMap,
   node_style_absolute,
   rayon::ParallelIterator,
@@ -396,7 +396,33 @@ impl GenerateStage<'_> {
     // walk. See `js_import_order`.
     let keeps_deferral = self.options.experimental.is_import_defer_enabled()
       && self.link_output.metas.iter().any(|meta| meta.wrapped_by_import_defer);
-    chunk_graph.chunk_table.iter_mut().for_each(|chunk| {
+    let is_wrapped = |idx: ModuleIdx| !self.link_output.metas[idx].wrap_kind().is_none();
+    chunk_graph.chunk_table.par_iter_mut_enumerated().for_each(|(_, chunk)| {
+      let imported_symbol_owner_from_other_chunk = chunk
+        .imports_from_other_chunks
+        .iter()
+        .flat_map(|(_, import_items)| {
+          import_items
+            .iter()
+            .map(|item| self.link_output.symbol_db.canonical_ref_for(item.import_ref).owner)
+        })
+        .filter_map(|idx| {
+          let module = self.link_output.module_table[idx].as_normal()?;
+          is_wrapped(module.idx).then_some(idx)
+        })
+        .collect::<FxHashSet<_>>();
+      // The walk below visits only these modules. When none is wrapped, no module depends on a lazy
+      // initialization.
+      if imported_symbol_owner_from_other_chunk.is_empty()
+        && !chunk
+          .entry_module_idx()
+          .into_iter()
+          .chain(chunk.modules.iter().copied())
+          .any(is_wrapped)
+      {
+        return;
+      }
+
       let roots: Vec<ModuleIdx> = match &chunk.kind {
         ChunkKind::EntryPoint { module, .. } => vec![*module],
         ChunkKind::Common => {
@@ -435,19 +461,6 @@ impl GenerateStage<'_> {
       // the wrapped module are usually lazy evaluate). So we need to adjust the initialization
       // order
       // manually.
-      let imported_symbol_owner_from_other_chunk = chunk
-        .imports_from_other_chunks
-        .iter()
-        .flat_map(|(_, import_items)| {
-          import_items
-            .iter()
-            .map(|item| self.link_output.symbol_db.canonical_ref_for(item.import_ref).owner)
-        })
-        .filter_map(|idx| {
-          let module = self.link_output.module_table[idx].as_normal()?;
-          (!self.link_output.metas[module.idx].wrap_kind().is_none()).then_some(idx)
-        })
-        .collect::<FxHashSet<_>>();
       let chunk_module_to_exec_order = chunk
         .modules
         .iter()
@@ -500,7 +513,6 @@ impl GenerateStage<'_> {
       // The modules whose first record in this scan is a tree-shaken CommonJS import. Without the
       // skip below, that record is the init position, and it moves nothing.
       let mut tree_shaken_first = FxHashSet::default();
-      let is_wrapped = |idx: ModuleIdx| !self.link_output.metas[idx].wrap_kind().is_none();
       // With the deferral kept, a record is the init position of a wrapped module only when it
       // starts the module and its importer has no wrapper. A start record in a wrapped importer
       // runs inside the start of the importer, for example in a cycle, so the module needs no
