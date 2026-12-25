@@ -670,3 +670,17 @@ Verification stays at observable compiler boundaries rather than reaching into p
 5. Full Rust, Node, WASI, Vite, formatting, lint, and repository validation remain the merge gate.
 
 The migration is complete only after `override_wrap_kind()`, `hoist_esm_wrapper`, and order-specific reads of interop wrapper fields are removed.
+
+## Unresolved Questions
+
+### Next steps for entry reachability
+
+`determine_reachable_modules()` spreads all entries through the graph together, because one walk per entry was slow for apps with many lazy routes. See [Reachability Propagation](./implementation.md#reachability-propagation). Still to do, in this order:
+
+1. **Run the full test suites.** The output matches the version before the change in 54,637 builds of the Rust fixtures, under 27 sets of options. `just test-rust`, `just test-node` and `just lint` have not been run on it.
+2. **Add tests.** `BitSet::union_changed` and `BitSet::intersects` fit into `set_operations_match_btree_sets`. The traversal needs two fixtures. In one, several lazy entries enter the same import cycle at different modules, since only a cycle gives a module a second turn. In the other, an entry's own module is a consumer-local barrel that other entries pass through.
+3. **Measure a real app.** So far the timings come from generated apps and cover the Rust core, not a whole Vite build. The build traced in #11700 (46,576 modules, 6,061 entries) would be a good one.
+4. **Add a benchmark with many lazy routes.** `crates/bench` has three.js, Rome and duplicated symbols. None of them targets lazy routes, so CI would not show the gain or catch a regression.
+5. **Speed up nested lazy routes.** When each lazy page statically imports its lazy parent, a build is as slow as before. From 4,000 to 16,000 such modules, `generate_chunks` goes from 48 to 783 ms and `finalize_assets` from 41 to 591 ms.
+
+Remove a step once it is done.
