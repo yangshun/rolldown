@@ -273,9 +273,9 @@ impl<Fs: FileSystem + Clone + 'static> ModuleTask<Fs> {
 
     let mut module = NormalModule {
       repr_name,
+      debug_id: self.resolved_id.output_debug_id(&self.ctx.options.cwd, &stable_id),
       stable_id,
       id,
-      debug_id: self.resolved_id.output_debug_id(&self.ctx.options.cwd),
       idx: self.module_idx,
       exec_order: u32::MAX,
       module_type: module_type.clone(),

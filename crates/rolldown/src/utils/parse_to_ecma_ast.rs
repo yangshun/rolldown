@@ -117,9 +117,10 @@ pub async fn parse_to_ecma_ast(
     })
     .await?;
 
-  let is_local_project_file = is_local_project_file(&resolved_id.id, &options.normalized_cwd);
-  let should_warn_on_invalid_annotation =
-    options.checks.contains(EventKindSwitcher::InvalidAnnotation) && is_local_project_file;
+  let should_warn_on_invalid_annotation = || {
+    options.checks.contains(EventKindSwitcher::InvalidAnnotation)
+      && is_local_project_file(&resolved_id.id, &options.normalized_cwd)
+  };
 
   PreProcessEcmaAst::default().build(
     ecma_ast,
