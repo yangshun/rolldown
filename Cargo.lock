@@ -2740,6 +2740,7 @@ name = "rolldown_fs"
 version = "1.6.0"
 dependencies = [
  "oxc_resolver",
+ "rustix",
  "vfs",
 ]
 
