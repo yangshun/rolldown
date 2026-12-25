@@ -68,6 +68,8 @@ export function bindingifyInputOptions(
   pluginContextData.moduleSideEffectsOption =
     typeof treeshake?.moduleSideEffects === 'function' ? treeshake.moduleSideEffects : undefined;
 
+  let failedLogBatch: number | null = null;
+
   return {
     input: bindingifyInput(inputOptions.input),
     plugins,
@@ -77,11 +79,14 @@ export function bindingifyInputOptions(
     platform: inputOptions.platform,
     shimMissingExports: inputOptions.shimMissingExports,
     logLevel: bindingifyLogLevel(logLevel),
-    onLog: (level, log) => {
-      if (log.jsLogJson != null) {
-        onLog(level, JSON.parse(log.jsLogJson));
-      } else {
-        onLog(level, log);
+    onLog: (level, log, batch) => {
+      // Rust queues all logs of a batch at once. A handler that throws must not get the rest.
+      if (batch !== null && batch === failedLogBatch) return;
+      try {
+        onLog(level, log.jsLogJson != null ? JSON.parse(log.jsLogJson) : log);
+      } catch (error) {
+        failedLogBatch = batch;
+        throw error;
       }
     },
     // After normalized, `false` will be converted to `undefined`, otherwise, default value will be assigned

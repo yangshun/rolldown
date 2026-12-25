@@ -10,13 +10,31 @@ pub type OnLogFn = dyn Fn(LogLevel, Log) -> Pin<Box<dyn Future<Output = anyhow::
   + Send
   + Sync;
 
+/// Delivers the logs in order, and none after the first one whose handler fails.
+pub type OnLogsFn = dyn for<'a> Fn(
+    LogLevel,
+    Box<dyn Iterator<Item = Log> + Send + 'a>,
+  ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'a>>
+  + Send
+  + Sync;
+
 #[derive(Clone, Debug)]
 #[debug("OnLogFn::Fn(...)")]
-pub struct OnLog(Arc<OnLogFn>);
+pub struct OnLog {
+  one: Arc<OnLogFn>,
+  many: Option<Arc<OnLogsFn>>,
+}
 
 impl OnLog {
   pub fn new(f: Arc<OnLogFn>) -> Self {
-    Self(f)
+    Self { one: f, many: None }
+  }
+
+  /// Sets a faster way to deliver many logs, for a callback whose result is slow to wait for.
+  #[must_use]
+  pub fn with_many(mut self, f: Arc<OnLogsFn>) -> Self {
+    self.many = Some(f);
+    self
   }
 
   /// Invokes the callback now; the returned future only waits for its result.
@@ -25,7 +43,23 @@ impl OnLog {
     log_level: LogLevel,
     log: Log,
   ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + 'static>> {
-    self.0(log_level, log)
+    (self.one)(log_level, log)
+  }
+
+  /// Invokes the callback for each log in order. A callback that fails gets no later log, and its
+  /// error is returned.
+  pub async fn call_in_order(
+    &self,
+    log_level: LogLevel,
+    logs: impl Iterator<Item = Log> + Send,
+  ) -> anyhow::Result<()> {
+    if let Some(many) = &self.many {
+      return many(log_level, Box::new(logs)).await;
+    }
+    for log in logs {
+      self.call(log_level, log).await?;
+    }
+    Ok(())
   }
 }
 
