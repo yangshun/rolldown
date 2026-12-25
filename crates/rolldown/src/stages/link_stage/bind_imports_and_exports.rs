@@ -728,6 +728,7 @@ impl LinkStage<'_> {
     &mut self,
     importer: ModuleIdx,
     exposed: &IndexBitSet<ModuleIdx>,
+    audited_react_exports: &mut FxHashMap<(ModuleIdx, CompactStr), bool>,
   ) {
     let meta = &self.metas[importer];
     for (&binding, &target) in &meta.named_import_to_cjs_module {
@@ -736,7 +737,9 @@ impl LinkStage<'_> {
         continue;
       }
       if let Some(module) = self.module_table[target].as_normal()
-        && is_audited_react_cjs_export(module, alias.property_name.as_str()).unwrap_or(false)
+        && *audited_react_exports.entry((target, alias.property_name.clone())).or_insert_with_key(
+          |(_, name)| is_audited_react_cjs_export(module, name.as_str()).unwrap_or(false),
+        )
       {
         binding.flags_mut(&mut self.symbols).insert(SymbolRefFlags::CjsFunctionNeverReadsThis);
         continue;
@@ -2002,13 +2005,15 @@ impl LinkStage<'_> {
         }
       }
     }
+    // Most modules import the same few React exports, and the check compares paths.
+    let mut audited_react_exports = FxHashMap::default();
     for (idx, (_, _, _, writes, _, _, _)) in self.metas.indices().zip(&resolved_meta_data) {
       // A barrel call can replace a sibling before a named import calls it.
       // Decide whether to bind the receiver only after resolving those calls.
       if let Some(exposed) = &exposed
         && !self.metas[idx].named_import_to_cjs_module.is_empty()
       {
-        self.mark_cjs_functions_never_reading_this(idx, exposed);
+        self.mark_cjs_functions_never_reading_this(idx, exposed, &mut audited_react_exports);
       }
       // A named call is unbound. Only callers that can supply the exports object
       // as `this` need the dependencies recorded by the scanner.
