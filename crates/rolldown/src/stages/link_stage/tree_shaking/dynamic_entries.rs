@@ -5,11 +5,13 @@
 use std::cmp::Reverse;
 
 use oxc::semantic::NodeId;
+use oxc_index::{IndexVec, index_vec};
 use petgraph::prelude::DiGraphMap;
 use rolldown_common::{
   EntryPoint, EntryPointKind, ImportKind, ImportRecordIdx, ImportRecordMeta, Module, ModuleIdx,
   ResolvedImportRecord, dynamic_import_usage::DynamicImportExportsUsage,
 };
+use rolldown_utils::IndexBitSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::stages::link_stage::LinkStage;
@@ -141,22 +143,31 @@ impl LinkStage<'_> {
   /// note: We can't use default entry point order, since they are sorted by stable_id.
   ///
   /// # Complexity
-  ///   - construct the dynamic entry relation graph: O(M), `M` the number of modules.
+  ///   - construct the dynamic entry relation graph: `O(M)` to find the modules that lead to an
+  ///     `import()`, `M` the number of modules. Each entry then walks only those of its modules.
   ///   - ref https://en.wikipedia.org/wiki/Tarjan%27s_strongly_connected_components_algorithm#Complexity
   ///     `O(|V|+|E|)`, for the most of the scenario the relation graph is sparsely connected, we
   ///     could assume it is `O(N)`, `N` is the number of dynamic entries.
-  ///   - So overall, the complexity is `O(M)`.
+  ///   - So overall, the complexity is `O(M)` plus the walks, which are short unless many entries
+  ///     share many modules that lead to an `import()`.
   pub(super) fn sort_dynamic_entries_by_topological_order(
     &self,
     dynamic_entries: &mut [EntryPoint],
   ) -> FxHashSet<ModuleIdx> {
+    if dynamic_entries.is_empty() {
+      return FxHashSet::default();
+    }
     let mut graph: DiGraphMap<ModuleIdx, ()> = DiGraphMap::new();
-
-    // TODO: Since we don't skip visited node, If a project has a lot of dynamic entries,
-    // and they are all connected, the performance may be impacted. But this seems rare in real world,
-    // we could optimize it later if needed.
-    for entry in dynamic_entries.iter() {
-      self.construct_dynamic_entry_graph(&mut graph, entry.idx);
+    let leads_to_dynamic_import = self.modules_leading_to_dynamic_import();
+    let mut last_walk = index_vec![0; self.module_table.modules.len()];
+    for (entry, walk) in dynamic_entries.iter().zip(1..) {
+      self.construct_dynamic_entry_graph(
+        &mut graph,
+        entry.idx,
+        &leads_to_dynamic_import,
+        &mut last_walk,
+        walk,
+      );
     }
     // https://docs.rs/petgraph/latest/petgraph/algo/fn.tarjan_scc.html
     // the order of struct connected component is sorted by reverse topological sort.
@@ -176,13 +187,52 @@ impl LinkStage<'_> {
     cycled_idx
   }
 
-  fn construct_dynamic_entry_graph(&self, g: &mut DiGraphMap<ModuleIdx, ()>, entry: ModuleIdx) {
-    let mut visited = FxHashSet::default();
+  /// The modules that have an `import()`, or that reach one that does without going through an
+  /// `import()`. Entering any other module adds nothing to the dynamic entry graph.
+  fn modules_leading_to_dynamic_import(&self) -> IndexBitSet<ModuleIdx> {
+    let modules = &self.module_table.modules;
+    // Not `importers_idx`, which leaves out some kinds of records that the walk follows.
+    let mut importers: IndexVec<ModuleIdx, Vec<ModuleIdx>> = index_vec![vec![]; modules.len()];
+    let mut leads_to_dynamic_import = IndexBitSet::new(modules.len());
+    let mut pending = vec![];
+    for module in modules.iter().filter_map(Module::as_normal) {
+      for rec in &module.import_records {
+        let Some(importee_idx) = rec.resolved_module else {
+          continue;
+        };
+        if rec.kind != ImportKind::DynamicImport {
+          importers[importee_idx].push(module.idx);
+        } else if leads_to_dynamic_import.set_bit(module.idx) {
+          pending.push(module.idx);
+        }
+      }
+    }
+    while let Some(module_idx) = pending.pop() {
+      for &importer_idx in &importers[module_idx] {
+        if leads_to_dynamic_import.set_bit(importer_idx) {
+          pending.push(importer_idx);
+        }
+      }
+    }
+    leads_to_dynamic_import
+  }
+
+  /// `last_walk` holds the number of the last walk that visited each module. Sharing it spares each
+  /// walk a visited set of its own.
+  fn construct_dynamic_entry_graph(
+    &self,
+    g: &mut DiGraphMap<ModuleIdx, ()>,
+    entry: ModuleIdx,
+    leads_to_dynamic_import: &IndexBitSet<ModuleIdx>,
+    last_walk: &mut IndexVec<ModuleIdx, u32>,
+    walk: u32,
+  ) {
     // Depth first with an explicit stack, since a long import chain overflows the call stack. Each
     // item is the dynamic entry that reaches a module and the module's records left to visit.
     let mut stack = vec![];
     let mut enter = |module_idx: ModuleIdx, root_node: ModuleIdx, stack: &mut Vec<_>| {
-      if visited.insert(module_idx)
+      if leads_to_dynamic_import.has_bit(module_idx)
+        && std::mem::replace(&mut last_walk[module_idx], walk) != walk
         && let Some(module) = self.module_table[module_idx].as_normal()
       {
         stack.push((root_node, module.import_records.iter()));

@@ -239,8 +239,8 @@ impl<'a> ReducedChunkGraph<'a> {
     // A `None` host means that the entry module is external or excluded. In general, to skip an
     // edge is not safe, because the cycle graph may never miss an edge. Here the skip drops no real
     // edge: `split_chunks` assigns such a module to no chunk, so the facade has no host to import.
-    // An included normal entry module always has an atom. `determine_reachable_modules_for_entry`
-    // sets the entry's own bit on its module, and `split_chunks` asserts that the bits of an
+    // An included normal entry module always has an atom. `determine_reachable_modules` sets the
+    // entry's own bit on its module, and `split_chunks` asserts that the bits of an
     // included module are not empty.
     let host = self.node_by_atom[self.host_atom_by_entry_bit[entry_bit]?];
     (facade != host).then_some((facade, host))

@@ -131,7 +131,7 @@ pub struct LinkingMetadata {
   pub dependencies: FxIndexSet<ModuleIdx>,
   /// The subset of module graph edges that force the target module to be loaded when this module
   /// executes, used by code splitting to compute per-entry reachability
-  /// (`determine_reachable_modules_for_entry`):
+  /// (`determine_reachable_modules`):
   ///
   /// - modules owning the canonical symbols referenced by this module's included statements
   ///   (these are what become cross-chunk symbol imports), and

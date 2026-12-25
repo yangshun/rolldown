@@ -8,9 +8,12 @@ use crate::{
     collect_wrapped_esm_init_targets_for_import_record, import_record_has_live_binding_consumer,
     record_is_init_obligation,
   },
-  stages::generate_stage::{
-    chunk_ext::ChunkDebugExt,
-    chunk_optimizer::{ChunkOptimizationGraph, RuntimeMergeCascade},
+  stages::{
+    generate_stage::{
+      chunk_ext::ChunkDebugExt,
+      chunk_optimizer::{ChunkOptimizationGraph, RuntimeMergeCascade},
+    },
+    link_stage::LinkStageOutput,
   },
   types::linking_metadata::{LinkingMetadata, LinkingMetadataVec},
   utils::chunk::normalize_preserve_entry_signature,
@@ -50,6 +53,87 @@ pub struct SplittingInfo {
 }
 
 pub type IndexSplittingInfo = IndexVec<ModuleIdx, SplittingInfo>;
+
+/// The order in which modules pass on their entry bits, and which of them still have to.
+struct ReachabilityTurns {
+  entries_len: u32,
+  /// Included normal modules in reverse execution order.
+  modules: Vec<ModuleIdx>,
+  /// Each module's place in `modules`, `u32::MAX` for a module that no entry can reach.
+  places: IndexVec<ModuleIdx, u32>,
+  /// One bit per place: the module has bits to pass on.
+  queued: Vec<u64>,
+  /// The place after the last turn taken in this round.
+  cursor: usize,
+}
+
+impl ReachabilityTurns {
+  fn new(link_output: &LinkStageOutput) -> Self {
+    let is_reachable = |idx: &ModuleIdx| {
+      link_output.metas[*idx].is_included && link_output.module_table[*idx].is_normal()
+    };
+    let mut modules =
+      link_output.sorted_modules.iter().rev().copied().filter(is_reachable).collect::<Vec<_>>();
+    let mut places = index_vec![u32::MAX; link_output.module_table.modules.len()];
+    for (&idx, place) in modules.iter().zip(0..) {
+      places[idx] = place;
+    }
+    // Every included module should have an execution order. One without it would only take its turn
+    // too early, which another round corrects.
+    for idx in link_output.module_table.modules.indices().filter(is_reachable) {
+      if places[idx] == u32::MAX {
+        places[idx] = u32::try_from(modules.len()).expect("module count should fit in u32");
+        modules.push(idx);
+      }
+    }
+    let queued = vec![0; modules.len().div_ceil(64)];
+    let entries_len = link_output.entries.values().map(Vec::len).sum::<usize>();
+    let entries_len = entries_len.try_into().expect("Too many entries, u32 overflowed.");
+    Self { entries_len, modules, places, queued, cursor: 0 }
+  }
+
+  /// Gives the module a turn, unless no entry can reach it.
+  fn queue(&mut self, module_idx: ModuleIdx) -> bool {
+    let place = self.places[module_idx] as usize;
+    let Some(word) = self.queued.get_mut(place / 64) else {
+      return false;
+    };
+    *word |= 1 << (place % 64);
+    true
+  }
+
+  /// The next queued module of this round, or the first one of the next round.
+  fn next(&mut self) -> Option<ModuleIdx> {
+    for start in [self.cursor, 0] {
+      let mut mask = u64::MAX << (start % 64);
+      for word in start / 64..self.queued.len() {
+        let queued = self.queued[word] & mask;
+        if queued != 0 {
+          let bit = queued.trailing_zeros() as usize;
+          self.queued[word] &= !(1 << bit);
+          self.cursor = word * 64 + bit + 1;
+          return Some(self.modules[word * 64 + bit]);
+        }
+        mask = u64::MAX;
+      }
+    }
+    None
+  }
+
+  /// Hands `bits` to `dependencies`, and gives a turn to each one that did not have them all.
+  fn spread<'a>(
+    &mut self,
+    bits: &BitSet,
+    dependencies: impl Iterator<Item = &'a ModuleIdx>,
+    index_splitting_info: &mut IndexSplittingInfo,
+  ) {
+    for &idx in dependencies {
+      if self.places[idx] != u32::MAX && index_splitting_info[idx].bits.union_changed(bits) {
+        self.queue(idx);
+      }
+    }
+  }
+}
 
 struct EntryStarReachEdges {
   forward: IndexVec<ModuleIdx, Vec<(ModuleIdx, bool)>>,
@@ -1465,26 +1549,11 @@ impl GenerateStage<'_> {
       .options
       .is_strict_execution_order_enabled()
       .then(|| self.pre_chunk_init_dependencies(used_symbol_refs_builder, pre_chunk_order_state));
-    for (entry_index, (&module_idx, entry_point)) in self
-      .link_output
-      .entries
-      .iter()
-      .flat_map(|(idx, entries)| entries.iter().map(move |e| (idx, e)))
-      .enumerate()
-    {
-      let is_user_defined_entry = matches!(
-        entry_point.kind,
-        EntryPointKind::UserDefined | EntryPointKind::EmittedUserDefined
-      );
-      self.determine_reachable_modules_for_entry(
-        module_idx,
-        entry_index.try_into().expect("Too many entries, u32 overflowed."),
-        index_splitting_info,
-        is_user_defined_entry,
-        init_dependencies.as_ref(),
-        pre_chunk_order_state,
-      );
-    }
+    self.determine_reachable_modules(
+      index_splitting_info,
+      init_dependencies.as_ref(),
+      pre_chunk_order_state,
+    );
     self.place_unselected_consumer_local_reexport_targets(
       index_splitting_info,
       pre_chunk_order_state,
@@ -1817,60 +1886,60 @@ impl GenerateStage<'_> {
     dependencies
   }
 
-  fn determine_reachable_modules_for_entry(
+  /// Sets the bit of every entry on each module that the entry reaches.
+  ///
+  /// All entries spread through the graph together. A module hands its whole set of entry bits to
+  /// each dependency, so an edge costs one `BitSet` union, not one visit per entry. Modules take
+  /// turns in reverse execution order: a module then has the bits of all its importers when its turn
+  /// comes. Only in an import cycle can new bits arrive later, and the module gets another turn in the
+  /// next round. See internal-docs/code-splitting/implementation.md#reachability-propagation.
+  fn determine_reachable_modules(
     &self,
-    entry_module_idx: ModuleIdx,
-    entry_index: u32,
     index_splitting_info: &mut IndexSplittingInfo,
-    is_user_defined_entry: bool,
     init_dependencies: Option<&IndexVec<ModuleIdx, Vec<ModuleIdx>>>,
     pre_chunk_order_state: &super::order_wrap_state::OrderWrapState,
   ) {
-    debug_assert!(
-      self.link_output.module_table[entry_module_idx].is_normal(),
-      "Entry module {entry_module_idx:?} should be a normal module. External dynamic imports should be filtered out in module_loader.rs."
-    );
-    let mut q = VecDeque::from([entry_module_idx]);
-    while let Some(module_idx) = q.pop_front() {
-      if !self.link_output.module_table[module_idx].is_normal() {
+    let mut turns = ReachabilityTurns::new(self.link_output);
+    let mut user_defined_entries = BitSet::new(turns.entries_len);
+    // The entries whose module is a consumer-local barrel, by barrel.
+    let mut barrel_entries: FxHashMap<ModuleIdx, BitSet> = FxHashMap::default();
+    let entries = self.link_output.entries.iter();
+    for ((&module_idx, entry_point), entry_index) in
+      entries.flat_map(|(idx, entries)| entries.iter().map(move |entry| (idx, entry))).zip(0..)
+    {
+      debug_assert!(
+        self.link_output.module_table[module_idx].is_normal(),
+        "Entry module {module_idx:?} should be a normal module. External dynamic imports should be filtered out in module_loader.rs."
+      );
+      if matches!(
+        entry_point.kind,
+        EntryPointKind::UserDefined | EntryPointKind::EmittedUserDefined
+      ) {
+        user_defined_entries.set_bit(entry_index);
+      }
+      if pre_chunk_order_state.is_consumer_local_reexport_route(module_idx) {
+        barrel_entries
+          .entry(module_idx)
+          .or_insert_with(|| BitSet::new(turns.entries_len))
+          .set_bit(entry_index);
+      }
+      if turns.queue(module_idx) {
+        index_splitting_info[module_idx].bits.set_bit(entry_index);
+      }
+    }
+
+    let mut bits = BitSet::default();
+    let mut route_dependencies = vec![];
+    while let Some(module_idx) = turns.next() {
+      bits.clone_from(&index_splitting_info[module_idx].bits);
+      let load_dependencies = self.link_output.metas[module_idx].load_dependencies.iter();
+      let init_dependencies = init_dependencies.map(|dependencies| &dependencies[module_idx]);
+      let dependencies = load_dependencies.chain(init_dependencies.into_iter().flatten());
+
+      if !pre_chunk_order_state.is_consumer_local_reexport_route(module_idx) {
+        turns.spread(&bits, dependencies, index_splitting_info);
         continue;
       }
-
-      let meta = &self.link_output.metas[module_idx];
-
-      if !self.link_output.metas[module_idx].is_included {
-        continue;
-      }
-
-      if index_splitting_info[module_idx].bits.has_bit(entry_index) {
-        continue;
-      }
-
-      index_splitting_info[module_idx].bits.set_bit(entry_index);
-      index_splitting_info[module_idx].share_count += 1;
-      // Tag as initial if reachable from a user-defined entry via static imports.
-      // See internal-docs/module-tags/implementation.md
-      if is_user_defined_entry {
-        index_splitting_info[module_idx].tags_bit_set.set_bit(ModuleTag::INITIAL_BIT);
-      }
-      let Some(module) = self.link_output.module_table[module_idx].as_normal() else {
-        continue;
-      };
-      let ctx = WrappedEsmInitTargetContext {
-        importer: module,
-        importer_meta: meta,
-        modules: &self.link_output.module_table.modules,
-        metas: &self.link_output.metas,
-        stmt_infos: &self.link_output.stmt_infos,
-        symbol_db: &self.link_output.symbol_db,
-        constant_value_map: &self.link_output.global_constant_symbol_map,
-        inline_const_mode: self.options.optimization.inline_const.map(|config| config.mode),
-        order_wrap_state: pre_chunk_order_state,
-        strict_execution_order: self.options.is_strict_execution_order_enabled(),
-      };
-      let is_consumer_local_barrel =
-        pre_chunk_order_state.is_consumer_local_reexport_route(module_idx);
-
       // A carrierized direct re-export barrel has no shared executable body after order lowering.
       // Its module-wide `load_dependencies` is the union of every re-export used by any entry, so
       // traversing it here would couple all routes before the per-record carrier even exists. A
@@ -1878,57 +1947,95 @@ impl GenerateStage<'_> {
       // ordinary full traversal. Otherwise preserve only consumer-local waypoint chains and
       // effectful carriers unconditionally. Selected leaves come from the consuming modules'
       // precomputed initialization dependencies.
-      if is_consumer_local_barrel && module_idx != entry_module_idx {
-        if module_namespace_is_referenced(module, meta, pre_chunk_order_state, |idx| {
-          self.link_output.metas[idx].is_included
-        }) {
-          // Namespace getters still reference nested namespace objects after forwarding
-          // statements disappear. Preserve those owners separately from leaf init demands.
-          for name in meta.sorted_and_non_ambiguous_resolved_exports.keys() {
-            let symbol_ref = self
-              .link_output
-              .symbol_db
-              .canonical_ref_resolving_namespace(meta.resolved_exports[name].symbol_ref);
-            if self.link_output.module_table[symbol_ref.owner]
-              .as_normal()
-              .is_some_and(|owner| owner.namespace_object_ref == symbol_ref)
-            {
-              q.push_back(symbol_ref.owner);
-            }
-          }
-        }
-        for rec in &module.import_records {
-          // A materialized namespace belongs to the consumers of that object. Adding it as an
-          // unconditional waypoint would import all its getter targets into unrelated consumers.
-          if rec.kind == ImportKind::Import
-            && let Some(importee_idx) = rec.resolved_module
-            && pre_chunk_order_state.is_consumer_local_reexport_route(importee_idx)
-            && !self.link_output.metas[importee_idx]
-              .module_namespace_included_reason
-              .contains(ModuleNamespaceIncludedReason::Unknown)
-          {
-            q.push_back(importee_idx);
-          }
-        }
-        for target in
-          collect_eager_order_cjs_carriers_for_consumer_local_route(&ctx, module_idx, |_| true)
+      if let Some(own_entries) = barrel_entries.get(&module_idx) {
+        turns.spread(own_entries, dependencies, index_splitting_info);
+        bits.subtract(own_entries);
+      }
+      if !bits.is_empty() {
+        route_dependencies.clear();
+        self.collect_consumer_local_route_dependencies(
+          module_idx,
+          pre_chunk_order_state,
+          &mut route_dependencies,
+        );
+        turns.spread(&bits, route_dependencies.iter(), index_splitting_info);
+      }
+    }
+
+    for info in index_splitting_info.iter_mut() {
+      info.share_count = info.bits.bit_count();
+      // Tag as initial if reachable from a user-defined entry via static imports.
+      // See internal-docs/module-tags/implementation.md
+      if info.bits.intersects(&user_defined_entries) {
+        info.tags_bit_set.set_bit(ModuleTag::INITIAL_BIT);
+      }
+    }
+  }
+
+  /// What a consumer-local barrel leads to for the entries that only pass through it.
+  fn collect_consumer_local_route_dependencies(
+    &self,
+    module_idx: ModuleIdx,
+    pre_chunk_order_state: &super::order_wrap_state::OrderWrapState,
+    dependencies: &mut Vec<ModuleIdx>,
+  ) {
+    let Some(module) = self.link_output.module_table[module_idx].as_normal() else {
+      return;
+    };
+    let meta = &self.link_output.metas[module_idx];
+    let ctx = WrappedEsmInitTargetContext {
+      importer: module,
+      importer_meta: meta,
+      modules: &self.link_output.module_table.modules,
+      metas: &self.link_output.metas,
+      stmt_infos: &self.link_output.stmt_infos,
+      symbol_db: &self.link_output.symbol_db,
+      constant_value_map: &self.link_output.global_constant_symbol_map,
+      inline_const_mode: self.options.optimization.inline_const.map(|config| config.mode),
+      order_wrap_state: pre_chunk_order_state,
+      strict_execution_order: self.options.is_strict_execution_order_enabled(),
+    };
+    if module_namespace_is_referenced(module, meta, pre_chunk_order_state, |idx| {
+      self.link_output.metas[idx].is_included
+    }) {
+      // Namespace getters still reference nested namespace objects after forwarding
+      // statements disappear. Preserve those owners separately from leaf init demands.
+      for name in meta.sorted_and_non_ambiguous_resolved_exports.keys() {
+        let symbol_ref = self
+          .link_output
+          .symbol_db
+          .canonical_ref_resolving_namespace(meta.resolved_exports[name].symbol_ref);
+        if self.link_output.module_table[symbol_ref.owner]
+          .as_normal()
+          .is_some_and(|owner| owner.namespace_object_ref == symbol_ref)
         {
-          let WrappedEsmInitTarget::CjsCarrier(key) = target else {
-            unreachable!("eager consumer-local target should be an order CJS carrier");
-          };
-          let carrier = pre_chunk_order_state
-            .order_cjs_carrier(key)
-            .expect("pre-chunk order CJS carrier should exist");
-          q.push_back(carrier.importee);
+          dependencies.push(symbol_ref.owner);
         }
-        continue;
       }
-      meta.load_dependencies.iter().copied().for_each(|dep_idx| {
-        q.push_back(dep_idx);
-      });
-      if let Some(dependencies) = init_dependencies {
-        q.extend(dependencies[module_idx].iter().copied());
+    }
+    for rec in &module.import_records {
+      // A materialized namespace belongs to the consumers of that object. Adding it as an
+      // unconditional waypoint would import all its getter targets into unrelated consumers.
+      if rec.kind == ImportKind::Import
+        && let Some(importee_idx) = rec.resolved_module
+        && pre_chunk_order_state.is_consumer_local_reexport_route(importee_idx)
+        && !self.link_output.metas[importee_idx]
+          .module_namespace_included_reason
+          .contains(ModuleNamespaceIncludedReason::Unknown)
+      {
+        dependencies.push(importee_idx);
       }
+    }
+    for target in
+      collect_eager_order_cjs_carriers_for_consumer_local_route(&ctx, module_idx, |_| true)
+    {
+      let WrappedEsmInitTarget::CjsCarrier(key) = target else {
+        unreachable!("eager consumer-local target should be an order CJS carrier");
+      };
+      let carrier = pre_chunk_order_state
+        .order_cjs_carrier(key)
+        .expect("pre-chunk order CJS carrier should exist");
+      dependencies.push(carrier.importee);
     }
   }
 
