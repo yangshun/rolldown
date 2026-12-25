@@ -1,3 +1,5 @@
+#[cfg(all(feature = "os", target_os = "linux"))]
+mod cached_read;
 mod file_system;
 #[cfg(feature = "memory")]
 mod memory;
@@ -8,4 +10,4 @@ mod os;
 pub use crate::file_system::{FileStat, FileSystem};
 #[cfg(feature = "os")]
 pub use os::OsFileSystem;
-pub use oxc_resolver::FileSystem as OxcResolverFileSystem;
+pub use oxc_resolver::{FileSystem as OxcResolverFileSystem, FileSystemOs};

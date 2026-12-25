@@ -24,3 +24,6 @@ os = []
 [dependencies]
 oxc_resolver = { workspace = true }
 vfs = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { workspace = true, features = ["fs"] }

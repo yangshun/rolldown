@@ -48,6 +48,13 @@ pub trait FileSystem: Send + Sync + OxcResolverFileSystem {
   ///
   /// * See [std::fs::metadata]
   fn stat(&self, path: &Path) -> io::Result<Option<FileStat>>;
+
+  /// The contents of the file when the page cache holds all of them, so that reading them does not
+  /// wait for the disk. `None` says nothing about the file, not even that it is missing: call
+  /// [`OxcResolverFileSystem::read`] then.
+  fn read_if_cached(&self, _path: &Path) -> Option<Vec<u8>> {
+    None
+  }
 }
 
 /// The `mtime`, size, `ctime` and inode of a file, from one stat. When two stats of one path give

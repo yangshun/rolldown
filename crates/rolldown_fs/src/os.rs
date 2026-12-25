@@ -10,7 +10,11 @@ use crate::file_system::{FileStat, FileSystem};
 
 /// Operating System
 #[derive(Clone)]
-pub struct OsFileSystem(Arc<FileSystemOs>);
+pub struct OsFileSystem {
+  inner: Arc<FileSystemOs>,
+  #[cfg(target_os = "linux")]
+  cached_reads: Arc<crate::cached_read::CachedReads>,
+}
 
 impl fmt::Debug for OsFileSystem {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -72,34 +76,44 @@ impl FileSystem for OsFileSystem {
     let (changed, inode) = (None, None);
     Ok(Some(FileStat { modified: metadata.modified().ok(), changed, len: metadata.len(), inode }))
   }
+
+  #[cfg(target_os = "linux")]
+  fn read_if_cached(&self, path: &Path) -> Option<Vec<u8>> {
+    self.cached_reads.read(path)
+  }
 }
 
 impl OxcResolverFileSystem for OsFileSystem {
   fn new(yarn_pnp: bool) -> Self {
-    Self(Arc::new(FileSystemOs::new(yarn_pnp)))
+    Self {
+      inner: Arc::new(FileSystemOs::new(yarn_pnp)),
+      // A Yarn PnP path can name a file inside a zip archive, which only `inner` can read.
+      #[cfg(target_os = "linux")]
+      cached_reads: Arc::new(crate::cached_read::CachedReads::new(!yarn_pnp)),
+    }
   }
 
   fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
-    self.0.read(path)
+    self.inner.read(path)
   }
 
   fn read_to_string(&self, path: &Path) -> io::Result<String> {
-    self.0.read_to_string(path)
+    self.inner.read_to_string(path)
   }
 
   fn metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-    self.0.metadata(path)
+    self.inner.metadata(path)
   }
 
   fn symlink_metadata(&self, path: &Path) -> io::Result<FileMetadata> {
-    self.0.symlink_metadata(path)
+    self.inner.symlink_metadata(path)
   }
 
   fn read_link(&self, path: &Path) -> Result<PathBuf, ResolveError> {
-    self.0.read_link(path)
+    self.inner.read_link(path)
   }
 
   fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
-    self.0.canonicalize(path)
+    self.inner.canonicalize(path)
   }
 }
