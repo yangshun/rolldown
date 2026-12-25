@@ -16,7 +16,7 @@ The pool costs a queue, a wakeup of the reader thread, a wakeup of the module ta
 
 `preadv2` with `RWF_NOWAIT` copies what the page cache holds and fails instead of waiting for the disk. So the module task tries that first, and hands the file to the pool when any of it is missing. The `stat` and `open` before it can still wait when the inode is not cached, but the resolver has normally just looked up the same path on a worker.
 
-On a 4-core VM with ext4 and a warm cache, this took 9.5% off the wall time and 16% off the CPU time of a 50,000-module build (best of four interleaved runs). A smaller app, built after dropping the page cache, was not slower either (three runs).
+On a 4-core VM with ext4 and a warm cache, this took about 6% off the wall time and 12% off the CPU time of a 50,000-module build (median of 14 paired runs). A smaller app, built after dropping the page cache, was not slower either (three runs).
 
 macOS and Windows have no equal call, so they always use the pool. So do Yarn PnP (a path can name a file in a zip archive) and file systems without `RWF_NOWAIT`.
 
