@@ -61,3 +61,70 @@ Object.defineProperty(exports, "__toESMCached", {
 });
 
 ```
+
+# Variant: initial-group: [code_splitting: enabled] [preserve_entry_signatures: AllowExtension]
+
+## warnings
+
+### UNSUPPORTED_FEATURE
+
+```text
+[UNSUPPORTED_FEATURE] `import defer` is currently lowered to a normal import, because a code splitting group sets `includeDependenciesRecursively: false`, so the chunks can import each other in a cycle. This changes execution timing because side effects run immediately instead of when the deferred import is first used. `experimental.importDefer` does not keep the deferred evaluation in this build yet.
+   ╭─[ main.js:1:1 ]
+   │
+ 1 │ import defer * as d from './d.js';
+   │ ─────────────────┬────────────────  
+   │                  ╰────────────────── The deferred phase is removed here.
+───╯
+
+```
+
+## Assets
+
+### initial.js
+
+```js
+// HIDDEN [\0rolldown/runtime.js]
+let ext_ns = require("ext-ns");
+ext_ns = __toESM(ext_ns);
+// main.js
+const lazyNamespace = () => ext_ns;
+Object.defineProperty(exports, "__toESM", {
+	enumerable: true,
+	get: function() {
+		return __toESM;
+	}
+});
+Object.defineProperty(exports, "lazyNamespace", {
+	enumerable: true,
+	get: function() {
+		return lazyNamespace;
+	}
+});
+
+```
+
+### main.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_initial = require("./initial.js");
+exports.lazyNamespace = require_initial.lazyNamespace;
+
+```
+
+### other.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_initial = require("./initial.js");
+let ext_ns = require("ext-ns");
+ext_ns = require_initial.__toESM(ext_ns);
+Object.defineProperty(exports, "c", {
+	enumerable: true,
+	get: function() {
+		return ext_ns;
+	}
+});
+
+```

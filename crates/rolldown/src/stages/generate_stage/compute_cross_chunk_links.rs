@@ -8,7 +8,7 @@ use crate::esm_init_obligations::{
 use crate::utils::chunk::conflict_resolver::{ConflictResolver, deconflict_order_key};
 use crate::utils::chunk::determine_export_mode::classify_export_mode;
 use crate::utils::chunk::normalize_preserve_entry_signature;
-use crate::utils::external_import_interop::external_import_needs_interop;
+use crate::utils::external_import_interop::{ChunkAssignments, chunk_external_interop_modes};
 use itertools::{Itertools, multizip};
 use oxc_index::{IndexVec, index_vec};
 use oxc_str::CompactStr;
@@ -2843,9 +2843,20 @@ impl GenerateStage<'_> {
               continue;
             }
 
-            if !index_chunk_direct_imports_from_external_modules[chunk_id]
-              .get(&import_ref.owner)
-              .is_some_and(|imports| external_import_needs_interop(imports))
+            // Ask the same question as the renderers, so a chunk imports the helper that it calls.
+            let external = self.link_output.module_table[import_ref.owner]
+              .as_external()
+              .expect("Should be external module here");
+            if chunk_external_interop_modes(
+              self.link_output,
+              ChunkAssignments::from_graph(chunk_graph),
+              chunk_id,
+              external.namespace_ref,
+              index_chunk_direct_imports_from_external_modules[chunk_id]
+                .get(&import_ref.owner)
+                .map(Vec::as_slice),
+            )
+            .is_none()
             {
               continue;
             }
@@ -2853,7 +2864,13 @@ impl GenerateStage<'_> {
             // Note: `__toESM` might have been referenced during `collect_depended_symbols` for
             // namespace or default imports from external modules. Named-only imports render as
             // direct `require()` bindings and must not inherit another chunk's `__toESM`.
-            let to_esm_ref = self.link_output.runtime.resolve_symbol("__toESM");
+            let to_esm_ref = self.link_output.runtime.resolve_symbol(
+              if self.link_output.metas[import_ref.owner].has_lazy_namespace_load {
+                "__toESMCached"
+              } else {
+                "__toESM"
+              },
+            );
             if symbol_chunk_table.chunk_of(to_esm_ref, &self.link_output.symbol_db).is_some() {
               // __toESM is in a chunk, so it's being used
               to_esm_ref
