@@ -13,7 +13,7 @@ use rustix::{
 /// See internal-docs/fs-and-io-scaling/design.md.
 pub struct CachedReads {
   /// Off for good once the kernel or a file system does not support `RWF_NOWAIT`, so that such a
-  /// setup opens only one file twice.
+  /// setup opens only a few files twice.
   enabled: AtomicBool,
 }
 

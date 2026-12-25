@@ -2,13 +2,23 @@
 
 ## Summary
 
-Rolldown reads source files while Tokio workers scan the module graph. The native reader pool limits concurrent reads and keeps blocking file calls off those workers. Oxc caches per-path metadata. [Implementation](./implementation.md)
+Rolldown reads source files while Tokio workers scan the module graph. On Linux, a module task reads a file itself when the page cache holds all of it. The native reader pool does every other read: it limits concurrent reads and keeps blocking file calls off those workers. Oxc caches per-path metadata. [Implementation](./implementation.md)
 
 ## Design principles and trade-offs
 
 Sharded persistent OS reader threads keep blocking file calls off Tokio workers without funneling thousands of reads through Tokio's single global blocking-pool mutex. On macOS (XNU / APFS), `open`/`read`/`close` contends on vnode and namecache locks past ~4 concurrent readers, so macOS defaults to `4` reader shards (`ROLLDOWN_MAX_BLOCKING_THREADS` overrides this when set). On Linux (`ext4`/`xfs` lockless RCU path walk) and other native targets, file reads scale well with core count, so the pool defaults to `available_parallelism().clamp(4, 32)` and spawns each shard lazily on first use so small builds only start as many threads as they touch.
 
 With warm fixtures on the 36-core M5 Ultra, replacing the sharded 4-reader pool with Tokio’s blocking pool (also capped at 4 blocking threads) added 8.0 ms at 14 workers and 15.0 ms at 36 workers on React 10k, along with 144 ms and 303 ms of aggregate system CPU, respectively; on the dashboard, the corresponding wall-time increases were 2.3 ms and 4.3 ms.
+
+### Reads that do not wait stay on the worker (Linux)
+
+The pool costs a queue, a wakeup of the reader thread, a wakeup of the module task, and a buffer that one thread allocates and another frees. That is worth it only when the read waits for the disk. For a file in the page cache, which is the usual case after the first build, it costs more than the read.
+
+`preadv2` with `RWF_NOWAIT` copies what the page cache holds and fails instead of waiting for the disk. So the module task tries that first, and hands the file to the pool when any of it is missing. The `stat` and `open` before it can still wait when the inode is not cached, but the resolver has normally just looked up the same path on a worker.
+
+On a 4-core VM with ext4 and a warm cache, this took 9.5% off the wall time and 16% off the CPU time of a 50,000-module build (best of four interleaved runs). A smaller app, built after dropping the page cache, was not slower either (three runs).
+
+macOS and Windows have no equal call, so they always use the pool. So do Yarn PnP (a path can name a file in a zip archive) and file systems without `RWF_NOWAIT`.
 
 ## Rejected Alternatives
 
