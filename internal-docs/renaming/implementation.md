@@ -25,7 +25,7 @@ Paths are relative to `crates/rolldown/src/`.
 
 1. Reserve the fixed names:
    - `Renamer::new` reserves the fixed names that the format prints: `require`, `module`, `exports`, `__filename`, `__dirname` and `Symbol` for CJS, and `exports` and `Symbol` for IIFE/UMD. It also reserves `Object`, `Promise`, the JS keywords and the global objects.
-   - `reserve_fixed_names` reserves each unresolved reference of the modules of the chunk (for example `console` and `window`). It also reserves the fixed names that the bodies of these modules print, and the fixed parameters of their CJS closures (`cjs_wrapper_fixed_params`).
+   - The `reserved_names` of each `ModuleScan` hold each unresolved reference of the modules of the chunk (for example `console` and `window`). They also hold the fixed names that the bodies of these modules print, and the fixed parameters of their CJS closures (`cjs_wrapper_fixed_params`).
 2. IIFE/UMD/CJS: external module namespaces (factory parameters, `require()` bindings). Authored.
 3. Entry chunks: the symbols that the entry exports (`referenced_symbols_by_entry_point_chunk`). Authored.
 4. The included top-level declarations of each module, entry module first (descending execution order). HMR references and the `this` binding of a CJS-wrapped module (`cjs_this_ref`) are synthesized. All other bindings go through `root_binding_kind`. In a CJS-wrapped module, this step gives names only to two kinds of binding:
@@ -40,9 +40,16 @@ Paths are relative to `crates/rolldown/src/`.
 8. Names with no symbol, through `create_conflictless_name` (synthesized): cross-chunk `require_<chunk>` bindings, external namespaces in node mode, and inline-common-chunk bridges.
 9. `rename_shadowing_symbols_in_nested_scopes`: the inner-binding passes, entry module first.
 
+## Parallel reads
+
+A chunk can hold every module of the build. `deconflict_chunk_symbols` therefore separates the reads from the assignment of names:
+
+- `scan_modules` reads batches of modules in parallel into one `ModuleScan` for each batch: the reserved names, the scopings for `InnerBindingNames`, and the top-level bindings of step 4 with their original names. The renamer then goes through the scans serially in naming order, because each name depends on the earlier names.
+- `rename_shadowing_symbols_in_nested_scopes` first asks `NestedScopeRenamer::captures_reference` in parallel which modules have a binding to rename. The passes of step 9 run serially, and only for these modules. All top-level names are final at that point, and a rename changes no name that another module reads, so the answers stay valid during the passes.
+
 ## Top-level names
 
-`Renamer::add_symbol_in_root_scope(symbol_ref, kind)` asks the resolver for the original name of the symbol:
+`Renamer::add_symbol_in_root_scope(symbol_ref, kind)` (or `add_canonical_symbol_in_root_scope`) asks the resolver for the original name of the symbol:
 
 - `Authored`: the renamer accepts the original name if the resolver has it free. A `$N` candidate must also not be bound in any scope of the module that owns the symbol (`is_name_available_with`). In a nested scope, the candidate would capture the references of the renamed binding itself. In the root scope of a CJS-wrapped module, the resolver does not see the binding, so the candidate would declare the same name two times.
 - `Synthesized`: no candidate can be in `InnerBindingNames`, original or not.
