@@ -5,7 +5,7 @@ mod utils;
 use std::{borrow::Cow, pin::Pin, sync::Arc};
 
 use oxc::ast_visit::VisitJs;
-use rolldown_error::{Diagnostic, DiagnosticOptions};
+use rolldown_error::{DiagnosticOptions, DiagnosticRenderer};
 use rolldown_plugin::{
   HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput,
   HookResolveIdReturn, HookTransformOutput, HookTransformOutputMap, HookUsage, LogWithoutPlugin,
@@ -132,10 +132,10 @@ impl Plugin for ViteDynamicImportVarsPlugin {
             .iter()
             .map(|warning| warning.to_diagnostic_with(&diagnostic_options))
             .collect();
-          let rendered =
-            Diagnostic::render_batch(&diagnostics, rolldown_error::stderr_supports_color());
-          for (warning, rendered) in warnings.iter().zip(rendered) {
-            ctx.warn(LogWithoutPlugin::from_rendered(warning, rendered));
+          let renderer =
+            DiagnosticRenderer::new(&diagnostics, rolldown_error::stderr_supports_color());
+          for (warning, diagnostic) in warnings.iter().zip(&diagnostics) {
+            ctx.warn(LogWithoutPlugin::from_rendered(warning, renderer.render(diagnostic)));
           }
         }
         if visitor.need_helper {

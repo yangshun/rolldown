@@ -1,6 +1,9 @@
 use arcstr::ArcStr;
 use rolldown_common::{Log, LogLevel, NormalizedBundlerOptions};
-use rolldown_error::{BuildDiagnostic, Diagnostic, DiagnosticOptions, EventKindSwitcher};
+use rolldown_error::{
+  BuildDiagnostic, Diagnostic, DiagnosticOptions, DiagnosticRenderer, EventKindSwitcher,
+};
+use rolldown_utils::rayon::{IntoParallelRefIterator, ParallelIterator};
 use rustc_hash::FxHashMap;
 
 /// Scan-stage warnings already emitted for modules fetched in an earlier scan (such as the HMR
@@ -90,12 +93,15 @@ pub enum HmrScanWarningsOutcome {
   FailedScan(Vec<BuildDiagnostic>),
 }
 
+/// How many warnings to render at once. The callback gets the first ones while the next ones are
+/// rendered.
+const RENDER_BATCH_LEN: usize = 256;
+
 /// Emit build warnings via the `on_log` callback.
 ///
-/// Respects `log_level: Silent` and `options.checks`, batch-renders diagnostics so the per-source
-/// line index is built once rather than per warning (#9748), and dispatches in order so a
-/// handler that throws to abort the build stops at the first failure without invoking later
-/// handlers.
+/// Respects `log_level: Silent` and `options.checks`, renders the warnings in parallel but indexes
+/// each source file only once (#9748), and dispatches in order so a handler that throws to abort
+/// the build stops at the first failure without invoking later handlers.
 pub async fn emit_warnings(
   warnings: &[BuildDiagnostic],
   options: &NormalizedBundlerOptions,
@@ -107,24 +113,27 @@ pub async fn emit_warnings(
     return Ok(());
   };
 
-  let warnings: Vec<&BuildDiagnostic> = warnings
-    .iter()
+  let diagnostic_options = DiagnosticOptions { cwd: options.cwd.clone() };
+  let warnings: Vec<(&BuildDiagnostic, Diagnostic)> = warnings
+    .par_iter()
     .filter(|d| {
       options.checks.contains(EventKindSwitcher::from_bits_truncate(1 << d.kind() as u32))
     })
+    .map(|warning| (warning, warning.to_diagnostic_with(&diagnostic_options)))
     .collect();
   if warnings.is_empty() {
     return Ok(());
   }
 
-  let diagnostic_options = DiagnosticOptions { cwd: options.cwd.clone() };
-  let diagnostics: Vec<Diagnostic> =
-    warnings.iter().map(|warning| warning.to_diagnostic_with(&diagnostic_options)).collect();
-  let rendered = Diagnostic::render_batch(&diagnostics, rolldown_error::stderr_supports_color());
-
-  let logs = warnings
-    .into_iter()
-    .zip(rendered)
-    .map(|(warning, rendered)| Log::from_rendered(warning, rendered));
+  let renderer = DiagnosticRenderer::new(
+    warnings.iter().map(|(_, diagnostic)| diagnostic),
+    rolldown_error::stderr_supports_color(),
+  );
+  let logs = warnings.chunks(RENDER_BATCH_LEN).flat_map(|warnings| {
+    warnings
+      .par_iter()
+      .map(|(warning, diagnostic)| Log::from_rendered(warning, renderer.render(diagnostic)))
+      .collect::<Vec<_>>()
+  });
   on_log.call_in_order(LogLevel::Warn, logs).await
 }

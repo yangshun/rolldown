@@ -54,7 +54,7 @@ test(
 // warning then. Rust queues the calls of many warnings at once, because waiting for each call
 // before the next one costs two thread switches per warning. So by the time Rust sees the error,
 // the calls for the later warnings are already queued, and the JS side has to skip them. The
-// second case throws after Rust has queued calls for the second time (`MAX_QUEUED_LOGS`).
+// second case throws after Rust has queued more calls several times (`QUEUED_LOGS_LEN`).
 test.each([1, 1500])(
   'throwing from a warning handler at call %i aborts before invoking later handlers',
   async (throwingCall) => {

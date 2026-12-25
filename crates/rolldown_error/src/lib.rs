@@ -9,7 +9,8 @@ pub type SingleBuildResult<T> = std::result::Result<T, BuildDiagnostic>;
 pub use crate::{
   build_diagnostic::consolidate_diagnostics,
   build_diagnostic::diagnostic::{
-    Diagnostic, DiagnosticPrimaryLocation, RenderedDiagnostic, stderr_supports_color,
+    Diagnostic, DiagnosticPrimaryLocation, DiagnosticRenderer, RenderedDiagnostic,
+    stderr_supports_color,
   },
   build_diagnostic::events::DiagnosableArcstr,
   build_diagnostic::events::ambiguous_external_namespace::AmbiguousExternalNamespaceModule,

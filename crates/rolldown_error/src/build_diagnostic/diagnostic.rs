@@ -1,7 +1,11 @@
-use std::{fmt::Display, fmt::Write as _, ops::Range};
+use std::{
+  fmt::{self, Display, Write as _},
+  ops::Range,
+  sync::OnceLock,
+};
 
 use arcstr::ArcStr;
-use ariadne::{Config, Label, Report, ReportBuilder, ReportKind, Span, sources};
+use ariadne::{Cache, Config, Label, Report, ReportBuilder, ReportKind, Source, Span, sources};
 use rustc_hash::FxHashMap;
 
 use crate::utils::{ByteLocator, is_context_too_long};
@@ -149,8 +153,7 @@ impl Diagnostic {
   }
 
   pub fn convert_to_string(&self, color: bool) -> String {
-    let mut cache = sources(self.files.clone());
-    self.convert_to_string_with_cache(color, &mut cache)
+    self.convert_to_string_with_cache(color, sources(self.files.clone()))
   }
 
   /// Like [`Self::convert_to_string`], but renders against a caller-owned ariadne
@@ -159,7 +162,7 @@ impl Diagnostic {
   fn convert_to_string_with_cache(
     &self,
     color: bool,
-    cache: &mut impl ariadne::Cache<DiagnosticFileId>,
+    mut cache: impl Cache<DiagnosticFileId>,
   ) -> String {
     let builder = self.init_report_builder();
     let mut output = Vec::new();
@@ -171,7 +174,7 @@ impl Diagnostic {
           .with_severity_prefix(false),
       )
       .finish()
-      .write_for_stdout(&mut *cache, &mut output);
+      .write_for_stdout(&mut cache, &mut output);
     match result {
       Ok(()) => String::from_utf8_lossy(&output).into_owned(),
       Err(_) => format!("[{}] {}", self.kind, self.title),
@@ -212,62 +215,80 @@ impl Diagnostic {
     let frame = render_code_frame(source, line, column);
     (!frame.is_empty()).then_some(frame)
   }
+}
 
-  /// Render many diagnostics at once, sharing per-source work across all of them.
-  ///
-  /// Rendering diagnostics one by one rebuilds the ariadne `Source` (its rope and
-  /// full line index) for the whole file on every diagnostic, so emitting N
-  /// diagnostics that point into the same large file is O(N^2) and can appear to
-  /// hang the build (#9748). Sharing the `Source` cache and a per-source line table
-  /// removes that quadratic factor — the line containing an offset is found in
-  /// O(log lines) per diagnostic, then its UTF-16 column is read by scanning only
-  /// that one line (see [`ByteLocator::locate_utf16`]).
-  ///
-  /// One residual cost is outside this batching: ariadne prints the entire labelled
-  /// line for every diagnostic, so a pathological input where N diagnostics all land
-  /// on one very long line (e.g. a minified bundle) still costs O(N * line_len)
-  /// inside ariadne itself — the within-line column scan is bounded by that same
-  /// line and is not the deciding factor. The cross-diagnostic O(N^2) blow-up that
-  /// actually caused the reported hang is what this removes.
-  ///
-  /// The iterator renders each diagnostic when it reaches it, so a caller can use the first ones
-  /// while it renders the rest.
-  pub fn render_batch(
-    diagnostics: &[Diagnostic],
-    color: bool,
-  ) -> impl Iterator<Item = RenderedDiagnostic> {
-    // Collect every source referenced by any diagnostic, deduplicated, so the
-    // ariadne cache builds each `Source` exactly once.
-    let mut files: FxHashMap<DiagnosticFileId, ArcStr> = FxHashMap::default();
+/// Renders many diagnostics, sharing the work per source file between all of them.
+///
+/// Rendering diagnostics one by one rebuilds the ariadne `Source` (its rope and
+/// full line index) for the whole file on every diagnostic, so emitting N
+/// diagnostics that point into the same large file is O(N^2) and can appear to
+/// hang the build (#9748). Sharing the `Source` and a per-source line table
+/// removes that quadratic factor — the line containing an offset is found in
+/// O(log lines) per diagnostic, then its UTF-16 column is read by scanning only
+/// that one line (see [`ByteLocator::locate_utf16`]).
+///
+/// One residual cost is outside this sharing: ariadne prints the entire labelled
+/// line for every diagnostic, so a pathological input where N diagnostics all land
+/// on one very long line (e.g. a minified bundle) still costs O(N * line_len)
+/// inside ariadne itself — the within-line column scan is bounded by that same
+/// line and is not the deciding factor. The cross-diagnostic O(N^2) blow-up that
+/// actually caused the reported hang is what this removes.
+///
+/// Several threads can render with the same renderer. The first one that needs a
+/// file indexes it.
+pub struct DiagnosticRenderer {
+  color: bool,
+  files: FxHashMap<DiagnosticFileId, RenderedFile>,
+}
+
+struct RenderedFile {
+  content: ArcStr,
+  index: OnceLock<(Source<ArcStr>, ByteLocator)>,
+}
+
+impl RenderedFile {
+  fn index(&self) -> &(Source<ArcStr>, ByteLocator) {
+    self.index.get_or_init(|| (Source::from(self.content.clone()), ByteLocator::new(&self.content)))
+  }
+}
+
+impl DiagnosticRenderer {
+  /// `diagnostics` are all that [`Self::render`] will get.
+  pub fn new<'a>(diagnostics: impl IntoIterator<Item = &'a Diagnostic>, color: bool) -> Self {
+    let mut files = FxHashMap::default();
     for diagnostic in diagnostics {
       for (id, content) in &diagnostic.files {
-        files.entry(id.clone()).or_insert_with(|| content.clone());
+        files
+          .entry(id.clone())
+          .or_insert_with(|| RenderedFile { content: content.clone(), index: OnceLock::new() });
       }
     }
-    let mut cache = sources(files.clone());
-    let mut locators: FxHashMap<DiagnosticFileId, ByteLocator> = FxHashMap::default();
-
-    diagnostics.iter().map(move |diagnostic| {
-      let primary_location = diagnostic.primary_location_with(&files, &mut locators);
-      let message = diagnostic.convert_to_string_with_cache(color, &mut cache);
-      RenderedDiagnostic { message, primary_location }
-    })
+    Self { color, files }
   }
 
-  /// Compute the primary location using a caller-owned per-source line-table
-  /// cache, so the line index for each file is built once across many lookups.
-  fn primary_location_with(
-    &self,
-    files: &FxHashMap<DiagnosticFileId, ArcStr>,
-    locators: &mut FxHashMap<DiagnosticFileId, ByteLocator>,
-  ) -> Option<DiagnosticPrimaryLocation> {
-    let first_label = self.labels.first()?;
-    let span = first_label.span();
-    let source_id = span.source();
-    let source = files.get(source_id)?;
-    let locator = locators.entry(source_id.clone()).or_insert_with(|| ByteLocator::new(source));
-    let (line, column, utf16_position) = locator.locate_utf16(source, span.start());
-    Some(DiagnosticPrimaryLocation { line, column, utf16_position })
+  pub fn render(&self, diagnostic: &Diagnostic) -> RenderedDiagnostic {
+    let primary_location = diagnostic.labels.first().and_then(|first_label| {
+      let span = first_label.span();
+      let file = self.files.get(span.source())?;
+      let (_, locator) = file.index();
+      let (line, column, utf16_position) = locator.locate_utf16(&file.content, span.start());
+      Some(DiagnosticPrimaryLocation { line, column, utf16_position })
+    });
+    let message = diagnostic.convert_to_string_with_cache(self.color, self);
+    RenderedDiagnostic { message, primary_location }
+  }
+}
+
+impl Cache<DiagnosticFileId> for &DiagnosticRenderer {
+  type Storage = ArcStr;
+
+  fn fetch(&mut self, id: &DiagnosticFileId) -> Result<&Source<ArcStr>, impl fmt::Debug> {
+    let file = self.files.get(id).ok_or_else(|| format!("Failed to fetch source '{id}'"))?;
+    Ok::<_, String>(&file.index().0)
+  }
+
+  fn display<'a>(&self, id: &'a DiagnosticFileId) -> Option<impl Display + 'a> {
+    Some(id)
   }
 }
 
@@ -363,7 +384,7 @@ impl Display for Diagnostic {
 
 #[cfg(test)]
 mod tests {
-  use super::{Diagnostic, Severity, render_code_frame};
+  use super::{Diagnostic, DiagnosticRenderer, Severity, render_code_frame};
 
   /// Char-by-char reference for [`Diagnostic::get_primary_location`]. Returns
   /// `(line, column, utf16_position)`.
@@ -401,6 +422,31 @@ mod tests {
           "mismatch at start {start} of {source:?}"
         );
       }
+    }
+  }
+
+  #[test]
+  fn shared_renderer_matches_rendering_alone() {
+    let mut diagnostics = Vec::new();
+    for (file, source) in [("a.js", "a();\nb('😀');\r\nc();\n"), ("b.js", ""), ("c.js", "é = 1")]
+    {
+      #[expect(clippy::cast_possible_truncation)]
+      for start in (0..=source.len() as u32).filter(|&i| source.is_char_boundary(i as usize)) {
+        let mut diagnostic = Diagnostic::new("TEST".into(), "title".into(), Severity::Warning);
+        let file_id = diagnostic.add_file(file, source);
+        diagnostic.add_label(&file_id, start..start, format!("label at {start}"));
+        diagnostics.push(diagnostic);
+      }
+    }
+    diagnostics.push(Diagnostic::new("NO_FILE".into(), "title".into(), Severity::Warning));
+
+    let renderer = DiagnosticRenderer::new(&diagnostics, false);
+    for diagnostic in diagnostics.iter().rev() {
+      let rendered = renderer.render(diagnostic);
+      assert_eq!(rendered.message, diagnostic.convert_to_string(false));
+      let location = rendered.primary_location.map(|l| (l.line, l.column, l.utf16_position));
+      let alone = diagnostic.get_primary_location();
+      assert_eq!(location, alone.map(|(_, line, column, utf16_pos)| (line, column, utf16_pos)));
     }
   }
 

@@ -408,8 +408,9 @@ fn normalize_create_js_module_options_option(
   })
 }
 
-/// How many logs can wait in the queue of the JS thread. Each one holds its rendered message.
-const MAX_QUEUED_LOGS: usize = 1000;
+/// How many logs to queue for the JS thread at once. It has up to two such batches, so that it can
+/// go on with the second one while Rust renders the next. Each log holds its rendered message.
+const QUEUED_LOGS_LEN: usize = 512;
 
 fn normalize_on_log_option(
   on_log: BindingOnLog,
@@ -431,19 +432,25 @@ fn normalize_on_log_option(
       let batch = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
       let ts_fn = ts_fn_for_batch.clone();
       Box::pin(async move {
+        let mut queued = Vec::new();
         loop {
-          let mut results: Vec<_> = logs
+          let next = logs
             .by_ref()
-            .take(MAX_QUEUED_LOGS)
+            .take(QUEUED_LOGS_LEN)
             .map(|log| ts_fn.invoke_eager((level.to_string(), log.into(), Some(batch)).into()))
             .collect();
+          let mut results = std::mem::replace(&mut queued, next);
           // The calls end in order. Wait for the last one first, so this task wakes up only once.
-          let Some(last) = results.pop() else { return Ok(()) };
-          let last = last.await;
-          for result in results {
-            result.await.context("onLog option")?;
+          if let Some(last) = results.pop() {
+            let last = last.await;
+            for result in results {
+              result.await.context("onLog option")?;
+            }
+            last.context("onLog option")?;
           }
-          last.context("onLog option")?;
+          if queued.is_empty() {
+            return Ok(());
+          }
         }
       })
     }))
