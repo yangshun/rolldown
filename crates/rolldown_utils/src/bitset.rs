@@ -57,6 +57,22 @@ impl BitSet {
     }
   }
 
+  /// Like [`Self::union`], and returns whether `self` got a new bit.
+  pub fn union_changed(&mut self, other: &Self) -> bool {
+    let head = &mut self.entries[..other.entries.len()];
+    // The loop has no early exit, so the compiler can vectorize it.
+    head.iter_mut().zip(&other.entries).fold(0, |added, (left, right)| {
+      let new = right & !*left;
+      *left |= new;
+      added | new
+    }) != 0
+  }
+
+  pub fn intersects(&self, other: &Self) -> bool {
+    self.entries.iter().zip(&other.entries).fold(0, |common, (left, right)| common | (left & right))
+      != 0
+  }
+
   /// `self &= a | b` without materializing `a | b`. A byte missing from both `a` and `b` is 0.
   pub fn intersect_with_union(&mut self, a: &Self, b: &Self) {
     let common = a.entries.len().min(b.entries.len()).min(self.entries.len());

@@ -357,6 +357,9 @@ impl GenerateStage<'_> {
         ChunkKind::Common => None,
       })
       .collect::<FxHashMap<ModuleIdx, ChunkIdx>>();
+    if dynamic_entry_modules.is_empty() {
+      return ReachedDynamicEntries { by_host_chunk, by_entry_chunk };
+    }
     for (entry_chunk_idx, chunk) in chunk_graph.chunk_table.iter_enumerated() {
       let ChunkKind::EntryPoint { meta, module: module_idx, .. } = chunk.kind else {
         continue;
