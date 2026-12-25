@@ -34,7 +34,6 @@ pub use crate::{
   types::event_kind::EventKind,
   utils::ResultExt,
   utils::downcast_napi_error_diagnostics,
-  utils::filter_out_disabled_diagnostics,
   utils::resolve_error_to_message,
 };
 

@@ -93,7 +93,7 @@ pub enum HmrScanWarningsOutcome {
 /// Emit build warnings via the `on_log` callback.
 ///
 /// Respects `log_level: Silent` and `options.checks`, batch-renders diagnostics so the per-source
-/// line index is built once rather than per warning (#9748), and dispatches sequentially so a
+/// line index is built once rather than per warning (#9748), and dispatches in order so a
 /// handler that throws to abort the build stops at the first failure without invoking later
 /// handlers.
 pub async fn emit_warnings(
@@ -122,8 +122,9 @@ pub async fn emit_warnings(
     warnings.iter().map(|warning| warning.to_diagnostic_with(&diagnostic_options)).collect();
   let rendered = Diagnostic::render_batch(&diagnostics, rolldown_error::stderr_supports_color());
 
-  for (warning, rendered) in warnings.into_iter().zip(rendered) {
-    on_log.call(LogLevel::Warn, Log::from_rendered(warning, rendered)).await?;
-  }
-  Ok(())
+  let logs = warnings
+    .into_iter()
+    .zip(rendered)
+    .map(|(warning, rendered)| Log::from_rendered(warning, rendered));
+  on_log.call_in_order(LogLevel::Warn, logs).await
 }

@@ -229,7 +229,13 @@ impl Diagnostic {
   /// inside ariadne itself — the within-line column scan is bounded by that same
   /// line and is not the deciding factor. The cross-diagnostic O(N^2) blow-up that
   /// actually caused the reported hang is what this removes.
-  pub fn render_batch(diagnostics: &[Diagnostic], color: bool) -> Vec<RenderedDiagnostic> {
+  ///
+  /// The iterator renders each diagnostic when it reaches it, so a caller can use the first ones
+  /// while it renders the rest.
+  pub fn render_batch(
+    diagnostics: &[Diagnostic],
+    color: bool,
+  ) -> impl Iterator<Item = RenderedDiagnostic> {
     // Collect every source referenced by any diagnostic, deduplicated, so the
     // ariadne cache builds each `Source` exactly once.
     let mut files: FxHashMap<DiagnosticFileId, ArcStr> = FxHashMap::default();
@@ -238,17 +244,14 @@ impl Diagnostic {
         files.entry(id.clone()).or_insert_with(|| content.clone());
       }
     }
-    let mut cache = sources(files.iter().map(|(id, content)| (id.clone(), content.clone())));
+    let mut cache = sources(files.clone());
     let mut locators: FxHashMap<DiagnosticFileId, ByteLocator> = FxHashMap::default();
 
-    diagnostics
-      .iter()
-      .map(|diagnostic| {
-        let primary_location = diagnostic.primary_location_with(&files, &mut locators);
-        let message = diagnostic.convert_to_string_with_cache(color, &mut cache);
-        RenderedDiagnostic { message, primary_location }
-      })
-      .collect()
+    diagnostics.iter().map(move |diagnostic| {
+      let primary_location = diagnostic.primary_location_with(&files, &mut locators);
+      let message = diagnostic.convert_to_string_with_cache(color, &mut cache);
+      RenderedDiagnostic { message, primary_location }
+    })
   }
 
   /// Compute the primary location using a caller-owned per-source line-table

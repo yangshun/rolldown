@@ -44,7 +44,10 @@ use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use url::Url;
 
-use std::sync::Arc;
+use std::sync::{
+  Arc,
+  atomic::{AtomicU32, Ordering},
+};
 
 fn normalize_generated_code_option(
   value: BindingGeneratedCodeOptions,
@@ -405,16 +408,44 @@ fn normalize_create_js_module_options_option(
   })
 }
 
+/// How many logs can wait in the queue of the JS thread. Each one holds its rendered message.
+const MAX_QUEUED_LOGS: usize = 1000;
+
 fn normalize_on_log_option(
   on_log: BindingOnLog,
   callbacks: &JsCallbackRelease,
 ) -> Option<rolldown::OnLog> {
   on_log.map(|ts_fn| {
     let ts_fn = callbacks.track(ts_fn);
+    let ts_fn_for_batch = ts_fn.clone();
     rolldown::OnLog::new(Arc::new(move |level, log| {
       // Enqueue the JS callback at call time; the returned future only waits for its result.
-      let result = ts_fn.invoke_eager((level.to_string(), log.into()).into());
+      let result = ts_fn.invoke_eager((level.to_string(), log.into(), None).into());
       Box::pin(async move { result.await.context("onLog option").map_err(anyhow::Error::from) })
+    }))
+    .with_many(Arc::new(move |level, mut logs| {
+      // Waiting for each call before the next one costs two thread switches per log, which is most
+      // of the time of a build with thousands of warnings. So enqueue many calls at once. Each one
+      // is still a JS call of its own. When one throws, the JS side skips the rest of its batch.
+      static NEXT_BATCH: AtomicU32 = AtomicU32::new(0);
+      let batch = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
+      let ts_fn = ts_fn_for_batch.clone();
+      Box::pin(async move {
+        loop {
+          let mut results: Vec<_> = logs
+            .by_ref()
+            .take(MAX_QUEUED_LOGS)
+            .map(|log| ts_fn.invoke_eager((level.to_string(), log.into(), Some(batch)).into()))
+            .collect();
+          // The calls end in order. Wait for the last one first, so this task wakes up only once.
+          let Some(last) = results.pop() else { return Ok(()) };
+          let last = last.await;
+          for result in results {
+            result.await.context("onLog option")?;
+          }
+          last.context("onLog option")?;
+        }
+      })
     }))
   })
 }

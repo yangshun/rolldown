@@ -10,8 +10,7 @@ use crate::{
   },
   utils::{
     create_bundler_config_from_binding_options::create_bundler_config_from_binding_options,
-    handle_result, handle_warnings, normalize_binding_options::NormalizedBindingOptions,
-    spawn_boxed_future,
+    handle_result, normalize_binding_options::NormalizedBindingOptions, spawn_boxed_future,
   },
 };
 use napi::{Env, bindgen_prelude::PromiseRaw};
@@ -101,8 +100,8 @@ impl BindingBundler {
         }
       };
 
-      if let Err(err) = handle_warnings(std::mem::take(&mut bundle_output.warnings), &options).await
-      {
+      let warnings = std::mem::take(&mut bundle_output.warnings);
+      if let Err(err) = rolldown::emit_warnings(&warnings, &options).await {
         let error = to_binding_error(&err.into(), cwd.clone());
         return Ok(napi::Either::A(BindingErrors::new(vec![error])));
       }
@@ -154,8 +153,8 @@ impl BindingBundler {
         }
       };
 
-      if let Err(err) = handle_warnings(std::mem::take(&mut bundle_output.warnings), &options).await
-      {
+      let warnings = std::mem::take(&mut bundle_output.warnings);
+      if let Err(err) = rolldown::emit_warnings(&warnings, &options).await {
         let error = to_binding_error(&err.into(), cwd.clone());
         return Ok(napi::Either::A(BindingErrors::new(vec![error])));
       }
@@ -285,8 +284,8 @@ async fn report_plugin_timings(
   let Some(timings) = PluginTimings::new(build_ms, measurement) else {
     return Ok(());
   };
-  handle_warnings(vec![BuildDiagnostic::plugin_timings(timings).with_severity_warning()], options)
-    .await
+  let warning = BuildDiagnostic::plugin_timings(timings).with_severity_warning();
+  rolldown::emit_warnings(&[warning], options).await
 }
 
 impl BindingBundler {

@@ -14,10 +14,6 @@ use napi::{
   bindgen_prelude::{PromiseRaw, ToNapiValue},
 };
 use napi_derive::napi;
-use rolldown::{Log, LogLevel, NormalizedBundlerOptions};
-use rolldown_error::{
-  BuildDiagnostic, Diagnostic, DiagnosticOptions, filter_out_disabled_diagnostics,
-};
 use rolldown_tracing::try_init_tracing;
 
 pub use normalize_binding_transform_options::normalize_binding_transform_options;
@@ -82,43 +78,4 @@ pub fn handle_result<T>(result: anyhow::Result<T>) -> napi::Result<T> {
     Ok(e) => e,
     Err(e) => napi::Error::from_reason(format!("Rolldown internal error: {e}")),
   })
-}
-
-pub async fn handle_warnings(
-  warnings: Vec<BuildDiagnostic>,
-  options: &NormalizedBundlerOptions,
-) -> anyhow::Result<()> {
-  if options.log_level == Some(LogLevel::Silent) {
-    return Ok(());
-  }
-  let Some(on_log) = options.on_log.as_ref() else {
-    return Ok(());
-  };
-
-  let warnings: Vec<BuildDiagnostic> =
-    filter_out_disabled_diagnostics(warnings, &options.checks).collect();
-  if warnings.is_empty() {
-    return Ok(());
-  }
-
-  // Render every warning up front through the batch API. Rendering per-warning
-  // rebuilds the line index / ariadne `Source` for the whole file each time,
-  // which is O(N^2) for many warnings in one large file and is what actually
-  // makes a high-volume build appear to hang (#9748).
-  let diagnostic_options = DiagnosticOptions { cwd: options.cwd.clone() };
-  let diagnostics: Vec<Diagnostic> =
-    warnings.iter().map(|warning| warning.to_diagnostic_with(&diagnostic_options)).collect();
-  let rendered = Diagnostic::render_batch(&diagnostics, rolldown_error::stderr_supports_color());
-
-  // Dispatch the callbacks sequentially, awaiting each before invoking the next.
-  // A warning handler is allowed to `throw` to abort the build, so we must stop at
-  // the first failure without invoking any later handler (and without leaving
-  // concurrent in-flight calls racing the returned error). The expensive part of
-  // #9748 was the per-warning re-render above, not the JS round-trip, so awaiting
-  // one call at a time does not reintroduce the hang.
-  for (warning, rendered) in warnings.into_iter().zip(rendered) {
-    on_log.call(LogLevel::Warn, Log::from_rendered(&warning, rendered)).await?;
-  }
-
-  Ok(())
 }
