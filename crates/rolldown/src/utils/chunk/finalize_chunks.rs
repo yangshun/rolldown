@@ -9,6 +9,7 @@ use rolldown_common::{
   NormalizedBundlerOptions, PathsOutputOption, SourceMapType, StaticImport, StrOrBytes,
 };
 use rolldown_error::BuildResult;
+use rolldown_sourcemap::sourcemap_to_json_string;
 #[cfg(not(target_family = "wasm"))]
 use rolldown_utils::rayon::IndexedParallelIterator;
 use rolldown_utils::{
@@ -286,7 +287,7 @@ fn hash_sourcemap_comment(
       // Hash raw JSON before Base64 encoding can hide generated placeholders.
       hasher.update(b"\n//# sourceMappingURL=data:application/json,");
       visit_with_placeholders_defaulted(
-        &map.to_json_string(),
+        &sourcemap_to_json_string(map),
         &HASH_PLACEHOLDER_LEFT_FINDER,
         |placeholder| chunks_by_placeholder.contains_key(placeholder),
         |bytes| hasher.update(bytes),
@@ -304,7 +305,7 @@ fn hash_sourcemap_comment(
         // Use the prepared map with normalized chunk placeholders as its stable hash input.
         let mut map_hasher = Xxh3::default();
         visit_with_placeholders_defaulted(
-          &map.to_json_string(),
+          &sourcemap_to_json_string(map),
           &HASH_PLACEHOLDER_LEFT_FINDER,
           |placeholder| chunks_by_placeholder.contains_key(placeholder),
           |bytes| map_hasher.update(bytes),
@@ -443,7 +444,7 @@ fn generate_sourcemap_hashes_by_idx(
       };
       index_sourcemap_hash_placeholders[idx].as_ref()?;
       let mut hasher = Xxh3::default();
-      hasher.update(map.to_json_string().as_bytes());
+      hasher.update(sourcemap_to_json_string(map).as_bytes());
       let hash = encode_hash_with_base(&hasher.digest128().to_le_bytes(), hash_base);
       Some((idx, hash))
     })

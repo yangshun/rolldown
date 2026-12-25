@@ -95,6 +95,16 @@ mod wasm_shims {
     }
   }
 
+  pub trait ParallelSliceMut<T: Send> {
+    fn par_chunks_mut(&mut self, chunk_size: usize) -> std::slice::ChunksMut<'_, T>;
+  }
+
+  impl<T: Send> ParallelSliceMut<T> for [T] {
+    fn par_chunks_mut(&mut self, chunk_size: usize) -> std::slice::ChunksMut<'_, T> {
+      self.chunks_mut(chunk_size)
+    }
+  }
+
   pub fn current_num_threads() -> usize {
     1
   }
@@ -103,7 +113,7 @@ mod wasm_shims {
 #[cfg(target_family = "wasm")]
 pub use wasm_shims::{
   IntoParallelIterator, IntoParallelRefIterator, IntoParallelRefMutIterator, IteratorExt,
-  ParallelBridge, ParallelIterator, ParallelSlice, current_num_threads,
+  ParallelBridge, ParallelIterator, ParallelSlice, ParallelSliceMut, current_num_threads,
 };
 
 #[cfg(not(target_family = "wasm"))]
