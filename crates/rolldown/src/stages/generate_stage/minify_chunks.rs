@@ -11,7 +11,7 @@ use oxc::{
 };
 use oxc_allocator::AllocatorPool;
 use rolldown_common::{InstantiatedChunk, MinifyOptions, NormalizedBundlerOptions, Output};
-use rolldown_ecmascript::{EcmaCompiler, MinifyMode};
+use rolldown_ecmascript::{EcmaCompiler, MinifyMode, SegmentSize, dce_in_segments};
 use rolldown_error::{BuildDiagnostic, BuildResult, Diagnostics, InvalidOptionType};
 use rolldown_sourcemap::{SourceMap, collapse_two_sourcemaps_owned};
 use rolldown_utils::rayon::current_num_threads;
@@ -19,6 +19,13 @@ use rolldown_utils::rayon::current_num_threads;
 use crate::type_alias::IndexInstantiatedChunks;
 
 use super::GenerateStage;
+
+/// The dead code of a chunk with at least this many bytes is removed on several threads. The code
+/// can differ a little from that of one thread, so this must not depend on the machine or on other
+/// chunks. See internal-docs/chunk-dce/design.md.
+const LARGE_CHUNK_SIZE: usize = 512 * 1024;
+/// Large enough for the work of a segment to outweigh the work of connecting it with the others.
+const SEGMENT_SIZE: usize = 64 * 1024;
 
 /// Everything needed to minify ECMAScript chunks, computed once per build. It owns its options,
 /// so `render_chunks` can hand each chunk to the rayon pool as soon as its rendering hooks
@@ -104,7 +111,6 @@ impl ChunkMinifier {
     preserve_tdz: bool,
   ) -> BuildResult<(String, Option<SourceMap>)> {
     let has_map = map.is_some();
-    let allocator_guard = self.allocator_pool.get();
     let mut minify_options = self.minify_options.clone();
     let mode = if preserve_tdz {
       MinifyMode::PreserveTdz
@@ -117,27 +123,45 @@ impl ChunkMinifier {
       // oxc reads this flag only to keep the bindings of an import declaration.
       compress.treeshake.invalid_import_side_effects = true;
     }
-    let (minified_content, detached_new_map, chunk_property_mangle_cache) = {
-      // TODO: Do we need to ensure `chunk.preliminary_filename` to be absolute path?
-      let (minified_content, new_map, chunk_property_mangle_cache) = EcmaCompiler::dce_or_minify(
-        &allocator_guard,
+    let segmented = if matches!(mode, MinifyMode::Dce) && content.len() >= LARGE_CHUNK_SIZE {
+      dce_in_segments(
         &content,
         self.source_type,
+        &minify_options,
+        &self.codegen_options,
         has_map,
-        filename,
-        mode,
-        minify_options,
-        self.codegen_options.clone(),
-      )?;
-      let detached = new_map.map(|m| {
-        let p = m.into_parts();
-        let names = p.names.into_iter().map(|n| Cow::Owned(n.into_owned())).collect();
-        SourceMap::new(None, names, None, vec![], vec![], p.tokens, None)
-      });
-      (minified_content, detached, chunk_property_mangle_cache)
+        // With a larger segment, there is little left to do for the other threads.
+        SegmentSize { ideal: SEGMENT_SIZE, max: content.len() / 2 },
+      )
+    } else {
+      None
     };
-    // Release the Oxc AST arena and unminified chunk string before sourcemap composition allocates.
-    drop(allocator_guard);
+    let (minified_content, detached_new_map, chunk_property_mangle_cache) =
+      if let Some((minified_content, new_map)) = segmented {
+        (minified_content, new_map, None)
+      } else {
+        // Dropped at the end of the block, to release the Oxc AST arena before sourcemap composition
+        // allocates.
+        let allocator_guard = self.allocator_pool.get();
+        // TODO: Do we need to ensure `chunk.preliminary_filename` to be absolute path?
+        let (minified_content, new_map, chunk_property_mangle_cache) = EcmaCompiler::dce_or_minify(
+          &allocator_guard,
+          &content,
+          self.source_type,
+          has_map,
+          filename,
+          mode,
+          minify_options,
+          self.codegen_options.clone(),
+        )?;
+        let detached = new_map.map(|m| {
+          let p = m.into_parts();
+          let names = p.names.into_iter().map(|n| Cow::Owned(n.into_owned())).collect();
+          SourceMap::new(None, names, None, vec![], vec![], p.tokens, None)
+        });
+        (minified_content, detached, chunk_property_mangle_cache)
+      };
+    // Release the unminified chunk string before sourcemap composition allocates.
     drop(content);
 
     if let Some(cache) = chunk_property_mangle_cache {

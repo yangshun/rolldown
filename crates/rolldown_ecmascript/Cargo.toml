@@ -15,8 +15,12 @@ workspace = true
 
 [dependencies]
 arcstr = { workspace = true }
+memchr = { workspace = true }
 oxc = { workspace = true }
+oxc_ecmascript = { workspace = true }
 oxc_sourcemap = { workspace = true }
 oxc_str = { workspace = true }
 rolldown_error = { workspace = true }
+rolldown_utils = { workspace = true }
+rustc-hash = { workspace = true }
 self_cell = { workspace = true }
