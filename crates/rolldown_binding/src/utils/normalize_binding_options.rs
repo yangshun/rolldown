@@ -416,45 +416,47 @@ fn normalize_on_log_option(
   on_log: BindingOnLog,
   callbacks: &JsCallbackRelease,
 ) -> Option<rolldown::OnLog> {
-  on_log.map(|ts_fn| {
-    let ts_fn = callbacks.track(ts_fn);
-    let ts_fn_for_batch = ts_fn.clone();
-    rolldown::OnLog::new(Arc::new(move |level, log| {
-      // Enqueue the JS callback at call time; the returned future only waits for its result.
-      let result = ts_fn.invoke_eager((level.to_string(), log.into(), None).into());
-      Box::pin(async move { result.await.context("onLog option").map_err(anyhow::Error::from) })
-    }))
-    .with_many(Arc::new(move |level, mut logs| {
-      // Waiting for each call before the next one costs two thread switches per log, which is most
-      // of the time of a build with thousands of warnings. So enqueue many calls at once. Each one
-      // is still a JS call of its own. When one throws, the JS side skips the rest of its batch.
-      static NEXT_BATCH: AtomicU32 = AtomicU32::new(0);
-      let batch = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
-      let ts_fn = ts_fn_for_batch.clone();
-      Box::pin(async move {
-        let mut queued = Vec::new();
-        loop {
-          let next = logs
-            .by_ref()
-            .take(QUEUED_LOGS_LEN)
-            .map(|log| ts_fn.invoke_eager((level.to_string(), log.into(), Some(batch)).into()))
-            .collect();
-          let mut results = std::mem::replace(&mut queued, next);
-          // The calls end in order. Wait for the last one first, so this task wakes up only once.
-          if let Some(last) = results.pop() {
-            let last = last.await;
-            for result in results {
-              result.await.context("onLog option")?;
-            }
-            last.context("onLog option")?;
+  let ts_fn = callbacks.track(on_log?);
+  let ts_fn_for_batch = ts_fn.clone();
+  let on_log = rolldown::OnLog::new(Arc::new(move |level, log| {
+    // Enqueue the JS callback at call time; the returned future only waits for its result.
+    let result = ts_fn.invoke_eager((level.to_string(), log.into(), None).into());
+    Box::pin(async move { result.await.context("onLog option").map_err(anyhow::Error::from) })
+  }));
+  if cfg!(target_family = "wasm") {
+    // emnapi runs the queued calls in a row, without the microtasks of a call before the next one.
+    return Some(on_log);
+  }
+  Some(on_log.with_many(Arc::new(move |level, mut logs| {
+    // Waiting for each call before the next one costs two thread switches per log, which is most
+    // of the time of a build with thousands of warnings. So enqueue many calls at once. Each one
+    // is still a JS call of its own. When one throws, the JS side skips the rest of its batch.
+    static NEXT_BATCH: AtomicU32 = AtomicU32::new(0);
+    let batch = NEXT_BATCH.fetch_add(1, Ordering::Relaxed);
+    let ts_fn = ts_fn_for_batch.clone();
+    Box::pin(async move {
+      let mut queued = Vec::new();
+      loop {
+        let next = logs
+          .by_ref()
+          .take(QUEUED_LOGS_LEN)
+          .map(|log| ts_fn.invoke_eager((level.to_string(), log.into(), Some(batch)).into()))
+          .collect();
+        let mut results = std::mem::replace(&mut queued, next);
+        // The calls end in order. Wait for the last one first, so this task wakes up only once.
+        if let Some(last) = results.pop() {
+          let last = last.await;
+          for result in results {
+            result.await.context("onLog option")?;
           }
-          if queued.is_empty() {
-            return Ok(());
-          }
+          last.context("onLog option")?;
         }
-      })
-    }))
-  })
+        if queued.is_empty() {
+          return Ok(());
+        }
+      }
+    })
+  })))
 }
 
 /// One `test`-shaped matcher: a string or `RegExp` becomes a regex; a function is the batched
