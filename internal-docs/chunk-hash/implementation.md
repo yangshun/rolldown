@@ -180,5 +180,6 @@ It almost works, but fails the `deconflict-hashes` case: when two chunks have th
 
 ## Related
 
+- `../chunk-dce/implementation.md` - dead code elimination of large chunks, which must not depend on other chunks because of invariant #1
 - Rollup reference implementation: [`src/utils/renderChunks.ts`](https://github.com/rollup/rollup/blob/master/src/utils/renderChunks.ts) (`transformChunksAndGenerateContentHashes`, `generateFinalHashes`)
 - Issue [#9339](https://github.com/rolldown/rolldown/issues/9339) — the bug that motivated normalizing placeholders out of the standalone content hash

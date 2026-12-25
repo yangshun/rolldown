@@ -2,14 +2,30 @@ use rolldown_common::{
   ImportKind, ImportRecordMeta, Module, ModuleIdx, ModuleType, OutputFormat, RuntimeHelper,
   StmtInfos, SymbolRef,
 };
+#[cfg(not(target_family = "wasm"))]
+use rolldown_utils::rayon::IndexedParallelIterator;
 use rolldown_utils::{
-  index_vec_ext::IndexVecRefExt, indexmap::FxIndexSet, rayon::ParallelIterator,
+  index_vec_ext::IndexVecRefExt,
+  indexmap::FxIndexSet,
+  rayon::{IntoParallelRefMutIterator, ParallelIterator},
 };
 use rustc_hash::FxHashSet;
 
 use crate::utils::external_import_interop::{import_record_needs_interop, specifier_needs_interop};
 
 use super::LinkStage;
+
+/// What `patch_module_dependencies` changes in the metadata of one module. Other modules read this
+/// metadata, so the changes are collected before any is written.
+/// See internal-docs/linking/parallel-passes/implementation.md.
+struct DependencyPatch {
+  /// Added to `LinkingMetadata::dependencies`.
+  dependencies: FxIndexSet<ModuleIdx>,
+  load_dependencies: FxIndexSet<ModuleIdx>,
+  execution_dependencies: FxIndexSet<ModuleIdx>,
+  /// Added to `LinkingMetadata::depended_runtime_helper`.
+  runtime_helper: RuntimeHelper,
+}
 
 impl LinkStage<'_> {
   /// Sets `has_lazy_namespace_load` on each external module that a module of a deferred closure
@@ -58,7 +74,6 @@ impl LinkStage<'_> {
   }
 
   #[tracing::instrument(level = "debug", skip_all)]
-  #[expect(clippy::too_many_lines)]
   pub(super) fn patch_module_dependencies(&mut self) {
     // Externals with an observer that inclusion could not attribute to a module that will get a
     // chunk. Chunks do not exist yet, so `is_included` stands in for "will have a chunk"; for such
@@ -79,7 +94,18 @@ impl LinkStage<'_> {
       && matches!(self.options.format, OutputFormat::Cjs)
       && self.metas.iter().any(|meta| meta.has_lazy_namespace_load);
 
-    let processed_module_results = self
+    let placement_entries = self.placement_entries();
+    let patch = |module_idx, dependencies, runtime_helper, folded_constant_owners| {
+      self.dependency_patch(
+        module_idx,
+        dependencies,
+        runtime_helper,
+        folded_constant_owners,
+        &placement_entries,
+      )
+    };
+
+    let dependency_patches = self
       .metas
       .par_iter_enumerated()
       .map(|(module_idx, meta)| {
@@ -165,7 +191,7 @@ impl LinkStage<'_> {
 
         let Module::Normal(module) = &self.module_table[module_idx] else {
           // External modules are not rendered, so they never need a runtime-helper edge.
-          return (
+          return patch(
             module_idx,
             extended_dependencies,
             RuntimeHelper::default(),
@@ -235,6 +261,31 @@ impl LinkStage<'_> {
             }
           }
         }
+
+        // inherit runtime helpers from dependencies
+        // Dependencies may be eliminated by tree-shaking, but their runtime helpers might still need to be transitively included.
+        // Example: see crates/rolldown/tests/rolldown/issues/4585 for a real-world case
+        // ```js
+        // // main.js
+        // import { A } from './a.js' // a.js has side effects and requires runtime helper
+        // console.log(A);
+        // // a.js
+        // export { A } from './lib.js'
+        // // lib.js
+        // export { resolve as A } from 'node:path' // generates
+        // // `__toESM(require('node:path'))` which requires runtime helper `__toESM`
+        // ```
+        //
+        // When `format: 'cjs'` and platform is set to `node`, external modules with `node:` prefix
+        // are considered side-effect free. Therefore `a.js` and `lib.js` are skipped in the linking phase,
+        // and only `main.js` is included.
+        //
+        // Since we're using `format: 'cjs'`, we need to generate code like `const path = __toESM(require('node:path'))`,
+        // but runtime helpers are calculated in isolation (main.js didn't reference any runtime helpers at this point).
+        // If we don't inherit runtime helpers from eliminated dependencies, the program will panic because
+        // `"__toESM" is not in any chunk, which is unexpected.
+        //
+        // Currently, only the `toESM` helper needs to be transitively included.
         let needs_inherit_to_esm_runtime = meta.dependencies.iter().any(|dep_module_idx| {
           let Some(_) = self.module_table[*dep_module_idx].as_normal() else {
             return false;
@@ -271,114 +322,16 @@ impl LinkStage<'_> {
         if reads_lazy_loaded_external_as_esm || imports_lazy_loaded_external {
           inherited_runtime |= RuntimeHelper::ToEsmCached;
         }
-        (module_idx, extended_dependencies, inherited_runtime, folded_constant_owners)
+        patch(module_idx, extended_dependencies, inherited_runtime, folded_constant_owners)
       })
       .collect::<Vec<_>>();
 
-    // inherit runtime helpers from dependencies
-    // Dependencies may be eliminated by tree-shaking, but their runtime helpers might still need to be transitively included.
-    // Example: see crates/rolldown/tests/rolldown/issues/4585 for a real-world case
-    // ```js
-    // // main.js
-    // import { A } from './a.js' // a.js has side effects and requires runtime helper
-    // console.log(A);
-    // // a.js
-    // export { A } from './lib.js'
-    // // lib.js
-    // export { resolve as A } from 'node:path' // generates
-    // // `__toESM(require('node:path'))` which requires runtime helper `__toESM`
-    // ```
-    //
-    // When `format: 'cjs'` and platform is set to `node`, external modules with `node:` prefix
-    // are considered side-effect free. Therefore `a.js` and `lib.js` are skipped in the linking phase,
-    // and only `main.js` is included.
-    //
-    // Since we're using `format: 'cjs'`, we need to generate code like `const path = __toESM(require('node:path'))`,
-    // but runtime helpers are calculated in isolation (main.js didn't reference any runtime helpers at this point).
-    // If we don't inherit runtime helpers from eliminated dependencies, the program will panic because
-    // `"__toESM" is not in any chunk, which is unexpected.
-    //
-    // Currently, only the `toESM` helper needs to be transitively included.
-    //
-    //
-    let tree_shaking = self.options.treeshake.is_some();
-    let strict_execution_order = self.options.is_strict_execution_order_enabled();
-    let placement_entries = self.placement_entries();
-    for (module_idx, extended_dependencies, runtime_helper, folded_constant_owners) in
-      processed_module_results
-    {
-      // Symbol-derived dependencies always force their owner module to be loaded. Import-record
-      // targets (what `meta.dependencies` holds at this point) only do so when evaluating them
-      // has side effects — the same edge semantics `include_side_effectful_dependencies` uses
-      // during tree-shaking and `compute_cross_chunk_links` uses when emitting bare imports.
-      //
-      // Record edges into user-defined entries, and into dynamic entries whose included statements
-      // only import or re-export, are kept even when side-effect-free. The entry's chunk exists
-      // regardless, and letting static importers participate in its bit pattern keeps shared code
-      // co-located with the entry chunk. For a user-defined entry, a module that an importer reads
-      // through it then loads at the position of that import
-      // (`code_splitting/chunk_import_order_kept_entry_reexport`). Rollup collapses code-less entry
-      // facades onto the chunk holding their exports (e.g. a statically imported re-export barrel
-      // that is also a dynamic entry must not push its re-export targets into a separate chunk, see
-      // rollup's `entry-without-code-dynamic`). A dynamic entry with code of its own does not
-      // collapse, and following the edge would mark everything that code imports as loaded by every
-      // static importer, even one that only reads a re-exported binding.
-      let execution_dependencies = strict_execution_order.then(|| {
-        extended_dependencies
-          .iter()
-          .copied()
-          .chain(self.metas[module_idx].dependencies.iter().copied().filter(|dep_idx| {
-            !tree_shaking || self.module_table[*dep_idx].side_effects().has_side_effects()
-          }))
-          .collect::<FxIndexSet<ModuleIdx>>()
-      });
-      let load_dependencies: FxIndexSet<ModuleIdx> =
-        if let Some(execution_dependencies) = &execution_dependencies {
-          execution_dependencies
-            .iter()
-            .copied()
-            .chain(
-              self.metas[module_idx]
-                .dependencies
-                .iter()
-                .copied()
-                .filter(|dep_idx| placement_entries.contains(dep_idx)),
-            )
-            .collect()
-        } else {
-          extended_dependencies
-            .iter()
-            .copied()
-            .chain(self.metas[module_idx].dependencies.iter().copied().filter(|dep_idx| {
-              !tree_shaking
-                || placement_entries.contains(dep_idx)
-                || self.module_table[*dep_idx].side_effects().has_side_effects()
-            }))
-            .collect()
-        };
-
-      let extra_constant_loads: Vec<ModuleIdx> = folded_constant_owners
-        .into_iter()
-        .filter(|&dep| dep != module_idx && self.metas[dep].is_included)
-        .collect();
-      let meta = &mut self.metas[module_idx];
-      meta.dependencies.extend(extended_dependencies);
-      meta.load_dependencies = load_dependencies;
-      meta.load_dependencies.extend(extra_constant_loads.iter().copied());
-      if let Some(mut execution_dependencies) = execution_dependencies {
-        execution_dependencies.extend(extra_constant_loads);
-        meta.execution_dependencies = execution_dependencies;
-      }
-      meta.depended_runtime_helper |= runtime_helper;
-
-      if !runtime_helper.is_empty() {
-        meta.dependencies.insert(self.runtime.id());
-        meta.load_dependencies.insert(self.runtime.id());
-        if strict_execution_order {
-          meta.execution_dependencies.insert(self.runtime.id());
-        }
-      }
-    }
+    self.metas.par_iter_mut().zip(dependency_patches).for_each(|(meta, patch)| {
+      meta.dependencies.extend(patch.dependencies);
+      meta.load_dependencies = patch.load_dependencies;
+      meta.execution_dependencies = patch.execution_dependencies;
+      meta.depended_runtime_helper |= patch.runtime_helper;
+    });
 
     // If the runtime module has side effects (e.g. from a plugin transform) and is included,
     // ensure entry modules depend on it so the code splitter can reach it via BFS.
@@ -389,7 +342,7 @@ impl LinkStage<'_> {
           for &entry_module_idx in self.entries.keys() {
             self.metas[entry_module_idx].dependencies.insert(runtime_idx);
             self.metas[entry_module_idx].load_dependencies.insert(runtime_idx);
-            if strict_execution_order {
+            if self.options.is_strict_execution_order_enabled() {
               self.metas[entry_module_idx].execution_dependencies.insert(runtime_idx);
             }
             self.metas[entry_module_idx].has_side_effectful_runtime_dep = true;
@@ -397,6 +350,66 @@ impl LinkStage<'_> {
         }
       }
     }
+  }
+
+  fn dependency_patch(
+    &self,
+    module_idx: ModuleIdx,
+    mut dependencies: FxIndexSet<ModuleIdx>,
+    runtime_helper: RuntimeHelper,
+    folded_constant_owners: FxIndexSet<ModuleIdx>,
+    placement_entries: &FxHashSet<ModuleIdx>,
+  ) -> DependencyPatch {
+    let tree_shaking = self.options.treeshake.is_some();
+    let strict_execution_order = self.options.is_strict_execution_order_enabled();
+    let record_dependencies = &self.metas[module_idx].dependencies;
+    // Symbol-derived dependencies always force their owner module to be loaded. Import-record
+    // targets (what `meta.dependencies` holds at this point) only do so when evaluating them
+    // has side effects — the same edge semantics `include_side_effectful_dependencies` uses
+    // during tree-shaking and `compute_cross_chunk_links` uses when emitting bare imports.
+    //
+    // Record edges into user-defined entries, and into dynamic entries whose included statements
+    // only import or re-export, are kept even when side-effect-free. The entry's chunk exists
+    // regardless, and letting static importers participate in its bit pattern keeps shared code
+    // co-located with the entry chunk. For a user-defined entry, a module that an importer reads
+    // through it then loads at the position of that import
+    // (`code_splitting/chunk_import_order_kept_entry_reexport`). Rollup collapses code-less entry
+    // facades onto the chunk holding their exports (e.g. a statically imported re-export barrel
+    // that is also a dynamic entry must not push its re-export targets into a separate chunk, see
+    // rollup's `entry-without-code-dynamic`). A dynamic entry with code of its own does not
+    // collapse, and following the edge would mark everything that code imports as loaded by every
+    // static importer, even one that only reads a re-exported binding.
+    let executes = |dep_idx: &ModuleIdx| {
+      !tree_shaking || self.module_table[*dep_idx].side_effects().has_side_effects()
+    };
+    let mut load_dependencies = dependencies.clone();
+    let mut execution_dependencies = FxIndexSet::default();
+    if strict_execution_order {
+      load_dependencies.extend(record_dependencies.iter().copied().filter(executes));
+      execution_dependencies.clone_from(&load_dependencies);
+      load_dependencies.extend(
+        record_dependencies.iter().copied().filter(|dep_idx| placement_entries.contains(dep_idx)),
+      );
+    } else {
+      load_dependencies.extend(
+        record_dependencies
+          .iter()
+          .copied()
+          .filter(|dep_idx| executes(dep_idx) || placement_entries.contains(dep_idx)),
+      );
+    }
+
+    let runtime = (!runtime_helper.is_empty()).then(|| self.runtime.id());
+    let extra_loads = folded_constant_owners
+      .into_iter()
+      .filter(|&dep| dep != module_idx && self.metas[dep].is_included)
+      .chain(runtime);
+    if strict_execution_order {
+      execution_dependencies.extend(extra_loads.clone());
+    }
+    load_dependencies.extend(extra_loads);
+    dependencies.extend(runtime);
+    DependencyPatch { dependencies, load_dependencies, execution_dependencies, runtime_helper }
   }
 
   /// User-defined entries and dynamic entries whose included statements only import or re-export.

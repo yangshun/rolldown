@@ -3,10 +3,15 @@ use std::collections::hash_map::Entry;
 use rolldown_common::{
   DeclaredSymbols, EntryPoint, ExportsKind, ImportKind, ImportRecordMeta, Module, ModuleIdx,
   OutputFormat, PreserveEntrySignatures, SharedNormalizedBundlerOptions, StmtInfo, StmtInfoMeta,
-  SymbolRef, SymbolRefFlags, TaggedSymbolRef, WrapKind,
+  StmtInfos, SymbolOrMemberExprRef, SymbolRef, SymbolRefFlags, TaggedSymbolRef, WrapKind,
   dynamic_import_usage::DynamicImportExportsUsage, side_effects::DeterminedSideEffects,
 };
-use rolldown_utils::IndexBitSet;
+#[cfg(not(target_family = "wasm"))]
+use rolldown_utils::rayon::IndexedParallelIterator;
+use rolldown_utils::{
+  IndexBitSet,
+  rayon::{IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator},
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::smallvec;
 
@@ -71,203 +76,134 @@ fn init_entry_point_stmt_info(
 
 impl LinkStage<'_> {
   #[tracing::instrument(level = "debug", skip_all)]
-  #[expect(clippy::too_many_lines)]
   pub(super) fn create_exports_for_ecma_modules(&mut self) {
-    // A partial scan can leave orphans in the module table, so only reachable importers count.
-    let reachable = self.reachable_modules();
-    for module in &mut self.module_table.modules {
-      let Some(module) = module.as_normal_mut().filter(|module| reachable.has_bit(module.idx))
-      else {
-        continue;
-      };
-      let usages = std::mem::take(&mut module.ecma_view.dynamic_import_rec_exports_usage);
-      for (rec_idx, usage) in usages {
-        let Some(importee) = module.import_records[rec_idx].resolved_module else { continue };
-        match self.dynamic_import_exports_usage_map.entry(importee) {
-          Entry::Vacant(vac) => {
-            vac.insert(usage);
-          }
-          Entry::Occupied(mut occ) => occ.get_mut().merge(usage),
-        }
-      }
-    }
-
-    // See internal-docs/code-splitting/implementation.md.
-    let receiver_importees = self
-      .module_table
-      .modules
-      .iter()
-      .filter_map(Module::as_normal)
-      .filter(|module| reachable.has_bit(module.idx))
-      .flat_map(|module| {
-        module.ecma_view.dynamic_import_called_names.iter().filter_map(|(rec_idx, names)| {
-          let importee = module.import_records[*rec_idx].resolved_module?;
-          names
-            .iter()
-            .any(|name| self.called_export_may_read_this(importee, name))
-            .then_some(importee)
-        })
-      })
-      .collect::<FxHashSet<_>>();
-    for importee in receiver_importees {
-      self.dynamic_import_exports_usage_map.insert(importee, DynamicImportExportsUsage::Complete);
-    }
-
-    let declared_side_effect_free = self
-      .module_table
-      .modules
-      .iter()
-      .filter(|module| matches!(module.side_effects(), DeterminedSideEffects::UserDefined(false)))
-      .map(Module::idx)
-      .collect::<FxHashSet<_>>();
     let prune_inline_exports = self.options.format.is_esm()
       && self.options.code_splitting.is_disabled()
       && self.options.treeshake.is_some();
-    let mut uncertain_inline_importees = FxHashSet::default();
-    for module in &mut self.module_table.modules {
-      let Some(module) = module.as_normal_mut().filter(|module| reachable.has_bit(module.idx))
-      else {
-        continue;
-      };
-      for record in &mut module.import_records {
-        if record.kind != ImportKind::DynamicImport {
-          continue;
-        }
-        let Some(importee) = record.resolved_module else { continue };
-        if prune_inline_exports
-          && record.meta.contains(ImportRecordMeta::DynamicImportNamespaceUncertain)
-        {
-          uncertain_inline_importees.insert(importee);
-        }
-        // An unused top-level import of a module declared side-effect free is removed even when the
-        // module exports `then`. With tree shaking, so is an unused `import.source()` (Principle 6
-        // of internal-docs/source-phase-imports/design.md).
-        if record.meta.contains(ImportRecordMeta::TopLevelPureDynamicImport)
-          && (declared_side_effect_free.contains(&importee)
-            || (self.options.treeshake.is_some() && record.is_source_phase()))
-        {
-          continue;
-        }
-        let meta = &self.metas[importee];
-        // Promise resolution calls `then` with the namespace as its receiver.
-        if meta.has_dynamic_exports || meta.resolved_exports.contains_key("then") {
-          self
-            .dynamic_import_exports_usage_map
-            .insert(importee, DynamicImportExportsUsage::Complete);
-          record.meta.remove(ImportRecordMeta::PureDynamicImport);
-        }
-      }
-    }
+    let uncertain_inline_importees = self.collect_dynamic_import_usages(prune_inline_exports);
 
-    for m in &mut self.module_table.modules {
-      let Some(ecma_module) = m.as_normal_mut() else { continue };
-      let idx = ecma_module.idx;
-      let linking_info = &mut self.metas[idx];
-      let stmt_infos = &mut self.stmt_infos[idx];
+    // Each module only changes its own metadata and statements.
+    // See internal-docs/linking/parallel-passes/implementation.md.
+    let create_exports =
+      |((module, meta), stmt_infos): ((&Module, &mut LinkingMetadata), &mut StmtInfos)| {
+        let ecma_module = module.as_normal()?;
+        let idx = ecma_module.idx;
+        let mut inlined_dynamic_namespace_symbols = None;
 
-      if let Some(entry) = self.entries.get(&idx).and_then(|entries| entries.first()) {
-        init_entry_point_stmt_info(
-          linking_info,
-          entry,
-          ecma_module.namespace_object_ref,
-          &self.dynamic_import_exports_usage_map,
-          self.options,
-          &self.overrode_preserve_entry_signature_map,
-          !ecma_module.dynamic_importers.is_empty(),
-        );
-      }
+        if let Some(entry) = self.entries.get(&idx).and_then(|entries| entries.first()) {
+          init_entry_point_stmt_info(
+            meta,
+            entry,
+            ecma_module.namespace_object_ref,
+            &self.dynamic_import_exports_usage_map,
+            self.options,
+            &self.overrode_preserve_entry_signature_map,
+            !ecma_module.dynamic_importers.is_empty(),
+          );
+        }
 
-      // Create facade StmtInfo that declares variables based on the missing exports, so they can participate in the symbol de-conflict and
-      // tree-shaking process.
-      linking_info.shimmed_missing_exports.iter().for_each(|(_name, symbol_ref)| {
-        let stmt_info = StmtInfo {
-          declared_symbols: smallvec![TaggedSymbolRef::normal(*symbol_ref)],
-          referenced_symbols: vec![],
-          eval_flags: false.into(),
-          import_records: Vec::new(),
-          #[cfg(debug_assertions)]
-          debug_label: None,
-          meta: StmtInfoMeta::default(),
-          ..Default::default()
-        };
-        stmt_infos.add_stmt_info(stmt_info);
-      });
-
-      // Generate export of Module Namespace Object for Namespace Import
-      // - Namespace import: https://tc39.es/ecma262/#prod-NameSpaceImport
-      // - Module Namespace Object: https://tc39.es/ecma262/#sec-module-namespace-exotic-objects
-      // Though Module Namespace Object is created in runtime, as a bundler, we have stimulus the behavior in compile-time and generate a
-      // real statement to construct the Module Namespace Object and assign it to a variable.
-      // This is only a concept of esm, so no need to care about this in commonjs. A module without
-      // module syntax (`ExportsKind::None`) still needs it when `import()` reads its namespace.
-      if matches!(ecma_module.exports_kind, ExportsKind::Esm | ExportsKind::None) {
-        let meta = &mut self.metas[ecma_module.idx];
-        let dynamically_read = (prune_inline_exports
-          && matches!(meta.wrap_kind(), WrapKind::Esm)
-          && !meta.is_canonical_exports_empty()
-          && !uncertain_inline_importees.contains(&idx))
-        .then(|| {
-          meta.dynamically_read_export_names(self.dynamic_import_exports_usage_map.get(&idx))
-        })
-        .flatten()
-        .filter(|names| {
-          // Reading an unused destructured key can still invoke a CommonJS property getter.
-          meta.canonical_exports(false).all(|(name, export)| {
-            names.contains(name)
-              || self
-                .symbols
-                .get(self.symbols.canonical_ref_for(export.symbol_ref))
-                .namespace_alias
-                .is_none()
-          })
+        // Create facade StmtInfo that declares variables based on the missing exports, so they can participate in the symbol de-conflict and
+        // tree-shaking process.
+        meta.shimmed_missing_exports.iter().for_each(|(_name, symbol_ref)| {
+          let stmt_info = StmtInfo {
+            declared_symbols: smallvec![TaggedSymbolRef::normal(*symbol_ref)],
+            referenced_symbols: vec![],
+            eval_flags: false.into(),
+            import_records: Vec::new(),
+            #[cfg(debug_assertions)]
+            debug_label: None,
+            meta: StmtInfoMeta::default(),
+            ..Default::default()
+          };
+          stmt_infos.add_stmt_info(stmt_info);
         });
-        let mut referenced_symbols = vec![];
-        let mut declared_symbols: DeclaredSymbols = smallvec![];
-        if !meta.is_canonical_exports_empty() || self.options.generated_code.symbols {
-          referenced_symbols.push(self.runtime.resolve_symbol("__exportAll").into());
-          referenced_symbols
-            .extend(meta.canonical_exports(false).map(|(_, export)| export.symbol_ref.into()));
-        }
-        if let Some(names) = dynamically_read {
-          let referenced_symbols =
-            std::iter::once(self.runtime.resolve_symbol("__exportAll").into())
-              .chain(meta.canonical_exports(false).filter_map(|(name, export)| {
-                names.contains(name).then_some(export.symbol_ref.into())
-              }))
-              .collect();
-          let alias = self.symbols.create_facade_root_symbol_ref(idx, "dynamic_namespace");
-          self.symbols.link(alias, ecma_module.namespace_object_ref);
-          meta.inlined_dynamic_namespace =
-            Some(Box::new(InlinedDynamicNamespace { alias, referenced_symbols }));
-        }
-        if !meta.star_exports_from_external_modules.is_empty() {
-          referenced_symbols.push(self.runtime.resolve_symbol("__reExport").into());
-          match self.options.format {
-            OutputFormat::Esm => {
-              meta.star_exports_from_external_modules.iter().copied().for_each(|rec_idx| {
-                let namespace_ref = ecma_module.import_records[rec_idx].namespace_ref;
-                referenced_symbols.push(namespace_ref.into());
-                declared_symbols.push(TaggedSymbolRef::normal(namespace_ref));
-              });
-            }
-            OutputFormat::Cjs | OutputFormat::Iife | OutputFormat::Umd => {}
+
+        // Generate export of Module Namespace Object for Namespace Import
+        // - Namespace import: https://tc39.es/ecma262/#prod-NameSpaceImport
+        // - Module Namespace Object: https://tc39.es/ecma262/#sec-module-namespace-exotic-objects
+        // Though Module Namespace Object is created in runtime, as a bundler, we have stimulus the behavior in compile-time and generate a
+        // real statement to construct the Module Namespace Object and assign it to a variable.
+        // This is only a concept of esm, so no need to care about this in commonjs. A module without
+        // module syntax (`ExportsKind::None`) still needs it when `import()` reads its namespace.
+        if matches!(ecma_module.exports_kind, ExportsKind::Esm | ExportsKind::None) {
+          let dynamically_read = (prune_inline_exports
+            && matches!(meta.wrap_kind(), WrapKind::Esm)
+            && !meta.is_canonical_exports_empty()
+            && !uncertain_inline_importees.contains(&idx))
+          .then(|| {
+            meta.dynamically_read_export_names(self.dynamic_import_exports_usage_map.get(&idx))
+          })
+          .flatten()
+          .filter(|names| {
+            // Reading an unused destructured key can still invoke a CommonJS property getter.
+            meta.canonical_exports(false).all(|(name, export)| {
+              names.contains(name)
+                || self
+                  .symbols
+                  .get(self.symbols.canonical_ref_for(export.symbol_ref))
+                  .namespace_alias
+                  .is_none()
+            })
+          });
+          let mut referenced_symbols = vec![];
+          let mut declared_symbols: DeclaredSymbols = smallvec![];
+          if !meta.is_canonical_exports_empty() || self.options.generated_code.symbols {
+            referenced_symbols.push(self.runtime.resolve_symbol("__exportAll").into());
+            referenced_symbols
+              .extend(meta.canonical_exports(false).map(|(_, export)| export.symbol_ref.into()));
           }
+          if let Some(names) = dynamically_read {
+            inlined_dynamic_namespace_symbols = Some(
+              std::iter::once(self.runtime.resolve_symbol("__exportAll").into())
+                .chain(meta.canonical_exports(false).filter_map(|(name, export)| {
+                  names.contains(name).then_some(export.symbol_ref.into())
+                }))
+                .collect::<Vec<SymbolOrMemberExprRef>>(),
+            );
+          }
+          if !meta.star_exports_from_external_modules.is_empty() {
+            referenced_symbols.push(self.runtime.resolve_symbol("__reExport").into());
+            match self.options.format {
+              OutputFormat::Esm => {
+                meta.star_exports_from_external_modules.iter().copied().for_each(|rec_idx| {
+                  let namespace_ref = ecma_module.import_records[rec_idx].namespace_ref;
+                  referenced_symbols.push(namespace_ref.into());
+                  declared_symbols.push(TaggedSymbolRef::normal(namespace_ref));
+                });
+              }
+              OutputFormat::Cjs | OutputFormat::Iife | OutputFormat::Umd => {}
+            }
+          }
+          // Create a StmtInfo to represent the statement that declares and constructs the Module Namespace Object.
+          // Corresponding AST for this statement will be created by the finalizer.
+          declared_symbols.push(TaggedSymbolRef::normal(ecma_module.namespace_object_ref));
+          let namespace_stmt_info = StmtInfo {
+            declared_symbols,
+            referenced_symbols,
+            eval_flags: false.into(),
+            import_records: Vec::new(),
+            #[cfg(debug_assertions)]
+            debug_label: None,
+            meta: StmtInfoMeta::default(),
+            ..Default::default()
+          };
+          stmt_infos.replace_namespace_stmt_info(namespace_stmt_info);
         }
-        // Create a StmtInfo to represent the statement that declares and constructs the Module Namespace Object.
-        // Corresponding AST for this statement will be created by the finalizer.
-        declared_symbols.push(TaggedSymbolRef::normal(ecma_module.namespace_object_ref));
-        let namespace_stmt_info = StmtInfo {
-          declared_symbols,
-          referenced_symbols,
-          eval_flags: false.into(),
-          import_records: Vec::new(),
-          #[cfg(debug_assertions)]
-          debug_label: None,
-          meta: StmtInfoMeta::default(),
-          ..Default::default()
-        };
-        stmt_infos.replace_namespace_stmt_info(namespace_stmt_info);
-      }
+        Some((idx, ecma_module.namespace_object_ref, inlined_dynamic_namespace_symbols?))
+      };
+    let inlined_dynamic_namespaces = self
+      .module_table
+      .modules
+      .par_iter()
+      .zip(self.metas.par_iter_mut())
+      .zip(self.stmt_infos.par_iter_mut())
+      .filter_map(create_exports)
+      .collect::<Vec<_>>();
+    for (idx, namespace_object_ref, referenced_symbols) in inlined_dynamic_namespaces {
+      let alias = self.symbols.create_facade_root_symbol_ref(idx, "dynamic_namespace");
+      self.symbols.link(alias, namespace_object_ref);
+      self.metas[idx].inlined_dynamic_namespace =
+        Some(Box::new(InlinedDynamicNamespace { alias, referenced_symbols }));
     }
 
     if !self.options.is_strict_execution_order_enabled() {
@@ -307,6 +243,99 @@ impl LinkStage<'_> {
         );
       }
     }
+  }
+
+  /// Fills `dynamic_import_exports_usage_map`. Returns the targets of dynamic imports whose
+  /// namespace use is uncertain, if `prune_inline_exports` is set.
+  fn collect_dynamic_import_usages(&mut self, prune_inline_exports: bool) -> FxHashSet<ModuleIdx> {
+    let mut uncertain_inline_importees = FxHashSet::default();
+    let mut importers = self
+      .module_table
+      .modules
+      .par_iter()
+      .filter_map(|module| {
+        let module = module.as_normal()?;
+        module.import_records.iter().any(|rec| rec.kind.is_dynamic()).then_some(module.idx)
+      })
+      .collect::<Vec<_>>();
+    if importers.is_empty() {
+      return uncertain_inline_importees;
+    }
+    // A partial scan can leave orphans in the module table, so only reachable importers count.
+    let reachable = self.reachable_modules();
+    importers.retain(|&idx| reachable.has_bit(idx));
+
+    for &importer in &importers {
+      let module = self.module_table[importer].as_normal_mut().unwrap();
+      let usages = std::mem::take(&mut module.ecma_view.dynamic_import_rec_exports_usage);
+      for (rec_idx, usage) in usages {
+        let Some(importee) = module.import_records[rec_idx].resolved_module else { continue };
+        match self.dynamic_import_exports_usage_map.entry(importee) {
+          Entry::Vacant(vac) => {
+            vac.insert(usage);
+          }
+          Entry::Occupied(mut occ) => occ.get_mut().merge(usage),
+        }
+      }
+    }
+
+    // See internal-docs/code-splitting/implementation.md.
+    let receiver_importees = importers
+      .iter()
+      .filter_map(|&importer| self.module_table[importer].as_normal())
+      .flat_map(|module| {
+        module.ecma_view.dynamic_import_called_names.iter().filter_map(|(rec_idx, names)| {
+          let importee = module.import_records[*rec_idx].resolved_module?;
+          names
+            .iter()
+            .any(|name| self.called_export_may_read_this(importee, name))
+            .then_some(importee)
+        })
+      })
+      .collect::<FxHashSet<_>>();
+    for importee in receiver_importees {
+      self.dynamic_import_exports_usage_map.insert(importee, DynamicImportExportsUsage::Complete);
+    }
+
+    let declared_side_effect_free = self
+      .module_table
+      .modules
+      .iter()
+      .filter(|module| matches!(module.side_effects(), DeterminedSideEffects::UserDefined(false)))
+      .map(Module::idx)
+      .collect::<FxHashSet<_>>();
+    for &importer in &importers {
+      let module = self.module_table[importer].as_normal_mut().unwrap();
+      for record in &mut module.import_records {
+        if record.kind != ImportKind::DynamicImport {
+          continue;
+        }
+        let Some(importee) = record.resolved_module else { continue };
+        if prune_inline_exports
+          && record.meta.contains(ImportRecordMeta::DynamicImportNamespaceUncertain)
+        {
+          uncertain_inline_importees.insert(importee);
+        }
+        // An unused top-level import of a module declared side-effect free is removed even when the
+        // module exports `then`. With tree shaking, so is an unused `import.source()` (Principle 6
+        // of internal-docs/source-phase-imports/design.md).
+        if record.meta.contains(ImportRecordMeta::TopLevelPureDynamicImport)
+          && (declared_side_effect_free.contains(&importee)
+            || (self.options.treeshake.is_some() && record.is_source_phase()))
+        {
+          continue;
+        }
+        let meta = &self.metas[importee];
+        // Promise resolution calls `then` with the namespace as its receiver.
+        if meta.has_dynamic_exports || meta.resolved_exports.contains_key("then") {
+          self
+            .dynamic_import_exports_usage_map
+            .insert(importee, DynamicImportExportsUsage::Complete);
+          record.meta.remove(ImportRecordMeta::PureDynamicImport);
+        }
+      }
+    }
+    uncertain_inline_importees
   }
 
   /// Modules reachable from the non-dynamic entries, as in the module loader.

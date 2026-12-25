@@ -2694,10 +2694,14 @@ name = "rolldown_ecmascript"
 version = "1.6.0"
 dependencies = [
  "arcstr",
+ "memchr",
  "oxc",
+ "oxc_ecmascript",
  "oxc_sourcemap",
  "oxc_str",
  "rolldown_error",
+ "rolldown_utils",
+ "rustc-hash",
  "self_cell",
 ]
 
@@ -2736,6 +2740,7 @@ name = "rolldown_fs"
 version = "1.6.0"
 dependencies = [
  "oxc_resolver",
+ "rustix",
  "vfs",
 ]
 
@@ -3189,6 +3194,7 @@ dependencies = [
  "memchr",
  "oxc",
  "oxc_sourcemap",
+ "rolldown_utils",
  "rustc-hash",
  "sugar_path",
 ]

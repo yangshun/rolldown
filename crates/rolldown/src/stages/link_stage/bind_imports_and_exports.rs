@@ -424,6 +424,7 @@ impl LinkStage<'_> {
       .filter(|(_, item)| item.side_effects().has_side_effects())
       .map(|(idx, _)| idx)
       .collect::<FxHashSet<ModuleIdx>>();
+    let direct_matches = self.match_direct_imports();
     let mut normal_symbol_exports_chain_map = FxHashMap::default();
     let mut binding_ctx = BindImportsAndExportsContext {
       index_modules: &self.module_table.modules,
@@ -440,9 +441,9 @@ impl LinkStage<'_> {
       lazy_barrel_uncertain_bindings: Vec::new(),
       external_import_source_merger: FxHashMap::default(),
     };
-    self.module_table.modules.iter().for_each(|module| {
-      binding_ctx.match_imports_with_exports(module.idx());
-    });
+    for (module, direct_matches) in self.module_table.modules.iter().zip(direct_matches) {
+      binding_ctx.match_imports_with_exports(module.idx(), direct_matches);
+    }
 
     self.diagnostics.extend(binding_ctx.diagnostics);
     self.lazy_barrel_uncertain_bindings = binding_ctx.lazy_barrel_uncertain_bindings;
@@ -527,6 +528,50 @@ impl LinkStage<'_> {
     let exposed = self.update_cjs_module_meta();
     self.resolve_member_expr_refs(&side_effects_modules, &normal_symbol_exports_chain_map, exposed);
     self.normal_symbol_exports_chain_map = normal_symbol_exports_chain_map;
+  }
+
+  /// Resolves the imports that need no link state besides `resolved_exports`, and links the ones
+  /// that bind to a declaration. The result has one item per named import of each module; `None`
+  /// means that `match_import_with_export` has to resolve it.
+  ///
+  /// The links can be written in parallel: nothing is linked before this pass, each import binding
+  /// belongs to its own module, and a target is never an import that links further. So no write can
+  /// see or replace another one, and a later serial `link` finds the same roots in any order.
+  ///
+  /// See internal-docs/linking/parallel-passes/implementation.md.
+  fn match_direct_imports(&mut self) -> Vec<Vec<Option<DirectMatch>>> {
+    let (modules, metas, options) = (&self.module_table.modules, &self.metas, self.options);
+    // `SymbolRefDb::link` also moves JSX flags to the target, which another module can own.
+    let links_in_parallel = !self.symbols.has_module_preserve_jsx();
+    self
+      .symbols
+      .inner_mut()
+      .par_iter_mut_enumerated()
+      .map(|(module_idx, local_db)| {
+        let Some(module) = modules[module_idx].as_normal() else { return vec![] };
+        let mut local_db = local_db.as_mut().filter(|_| links_in_parallel);
+        module
+          .named_imports
+          .values()
+          .map(|named_import| {
+            let mut direct_match =
+              match_direct_import(modules, metas, options, module, named_import)?;
+            if let DirectMatch::Normal { symbol, linked, .. } = &mut direct_match
+              && let Some(local_db) = local_db.as_deref_mut()
+            {
+              let imported_as = named_import.imported_as;
+              if *symbol != imported_as {
+                let data = local_db.get_classic_data_mut(imported_as.symbol);
+                debug_assert!(data.link.is_none(), "an import is linked only once");
+                data.link = Some(*symbol);
+              }
+              *linked = true;
+            }
+            Some(direct_match)
+          })
+          .collect()
+      })
+      .collect()
   }
 
   /// Lazy barrel skips a record only when no name is requested through it, so imports whose
@@ -2250,6 +2295,78 @@ impl LinkStage<'_> {
   }
 }
 
+/// How [`match_direct_import`] resolved an import.
+enum DirectMatch {
+  /// See [`MatchImportKind::Normal`].
+  Normal { symbol: SymbolRef, reexports: Vec<SymbolRef>, linked: bool },
+  /// See [`MatchImportKind::NormalAndNamespace`].
+  CommonJs { namespace_ref: SymbolRef, alias: CompactStr },
+}
+
+/// Resolves the common imports the way `match_import_with_export` does, but without writing link
+/// state, so that modules can be processed in parallel. Returns `None` for everything else: missing
+/// and ambiguous exports, cycles, dynamic fallbacks, and records that lazy barrel skipped.
+///
+/// When a rule changes in `match_import_with_export`, change it here too, or return `None` for the
+/// imports that it affects.
+fn match_direct_import<'a>(
+  modules: &'a IndexModules,
+  metas: &LinkingMetadataVec,
+  options: &SharedOptions,
+  mut importer: &'a NormalModule,
+  mut named_import: &'a NamedImport,
+) -> Option<DirectMatch> {
+  /// Longer chains are most likely cycles, which `match_import_with_export` reports.
+  const MAX_REEXPORTS: usize = 32;
+
+  let mut reexports = vec![];
+  loop {
+    let rec = &importer.import_records[named_import.record_idx];
+    let importee = match &modules[rec.resolved_module?] {
+      Module::Normal(importee) => importee,
+      Module::External(_) => {
+        return options.format.keep_esm_import_export_syntax().then(|| DirectMatch::Normal {
+          symbol: named_import.imported_as,
+          reexports: vec![],
+          linked: false,
+        });
+      }
+    };
+    let meta = &metas[importee.idx];
+    if matches!(importee.exports_kind, ExportsKind::CommonJs) {
+      return match &named_import.imported {
+        Specifier::Literal(alias) if meta.preserved_cjs_default_ref.is_none() => {
+          Some(DirectMatch::CommonJs { namespace_ref: rec.namespace_ref, alias: alias.clone() })
+        }
+        _ => None,
+      };
+    }
+    let symbol = match &named_import.imported {
+      Specifier::Star => meta
+        .deferred_namespace_ref
+        .filter(|_| rec.is_defer_phase())
+        .unwrap_or(importee.namespace_object_ref),
+      Specifier::Literal(name) => {
+        let export = meta.resolved_exports.get(name)?;
+        if export.came_from_commonjs || export.potentially_ambiguous_symbol_refs.is_some() {
+          return None;
+        }
+        export.symbol_ref
+      }
+    };
+    let owner = modules[symbol.owner].as_normal()?;
+    let Some(next_import) = owner.named_imports.get(&symbol) else {
+      return Some(DirectMatch::Normal { symbol, reexports, linked: false });
+    };
+    if reexports.len() == MAX_REEXPORTS {
+      return None;
+    }
+    reexports.push(next_import.imported_as);
+    importer = owner;
+    named_import = next_import;
+  }
+}
+
 struct BindImportsAndExportsContext<'a> {
   pub index_modules: &'a IndexModules,
   pub import_cycles: &'a ImportCycles,
@@ -2269,7 +2386,12 @@ struct BindImportsAndExportsContext<'a> {
 }
 
 impl BindImportsAndExportsContext<'_> {
-  fn match_imports_with_exports(&mut self, module_idx: ModuleIdx) {
+  #[expect(clippy::too_many_lines)]
+  fn match_imports_with_exports(
+    &mut self,
+    module_idx: ModuleIdx,
+    direct_matches: Vec<Option<DirectMatch>>,
+  ) {
     let Module::Normal(module) = &self.index_modules[module_idx] else {
       return;
     };
@@ -2279,7 +2401,10 @@ impl BindImportsAndExportsContext<'_> {
     // clearing before each call preserves behavior while reusing this allocation instead of
     // allocating a fresh `Vec` per import.
     let mut matching_ctx = MatchingContext { tracker_stack: Vec::new() };
-    for (imported_as_ref, named_import) in &module.named_imports {
+    debug_assert_eq!(module.named_imports.len(), direct_matches.len());
+    for ((imported_as_ref, named_import), direct_match) in
+      module.named_imports.iter().zip(direct_matches)
+    {
       let match_import_span = tracing::trace_span!(
         "MATCH_IMPORT",
         module_id = module.stable_id.as_str(),
@@ -2348,16 +2473,28 @@ impl BindImportsAndExportsContext<'_> {
           Specifier::Literal(_) => {}
         }
       }
-      matching_ctx.tracker_stack.clear();
-      let ret = self.match_import_with_export(
-        &mut matching_ctx,
-        ImportTracker {
-          importer: module_idx,
-          importee: resolved_module_idx,
-          imported: named_import.imported.clone(),
-          imported_as: *imported_as_ref,
-        },
-      );
+      let mut is_linked = false;
+      let ret = match direct_match {
+        Some(DirectMatch::Normal { symbol, reexports, linked }) => {
+          is_linked = linked;
+          MatchImportKind::Normal(MatchImportKindNormal { symbol, reexports })
+        }
+        Some(DirectMatch::CommonJs { namespace_ref, alias }) => {
+          MatchImportKind::NormalAndNamespace { namespace_ref, alias }
+        }
+        None => {
+          matching_ctx.tracker_stack.clear();
+          self.match_import_with_export(
+            &mut matching_ctx,
+            ImportTracker {
+              importer: module_idx,
+              importee: resolved_module_idx,
+              imported: named_import.imported.clone(),
+              imported_as: *imported_as_ref,
+            },
+          )
+        }
+      };
 
       tracing::trace!(result = ret.kind_name(), "matched import with export");
       if ret.is_lazy_barrel_uncertain() {
@@ -2435,9 +2572,13 @@ impl BindImportsAndExportsContext<'_> {
               self.metas[module_idx].dependencies.insert(r.owner);
             }
           }
-          self.normal_symbol_exports_chain_map.insert(*imported_as_ref, reexports);
+          if !reexports.is_empty() {
+            self.normal_symbol_exports_chain_map.insert(*imported_as_ref, reexports);
+          }
 
-          self.symbol_db.link(*imported_as_ref, symbol);
+          if !is_linked {
+            self.symbol_db.link(*imported_as_ref, symbol);
+          }
         }
         MatchImportKind::Namespace { namespace_ref } => {
           self.symbol_db.link(*imported_as_ref, namespace_ref);
@@ -2761,6 +2902,7 @@ impl BindImportsAndExportsContext<'_> {
     }
   }
 
+  /// Most imports don't get here, because [`match_direct_import`] resolves them by the same rules.
   fn match_import_with_export(
     &mut self,
     ctx: &mut MatchingContext,

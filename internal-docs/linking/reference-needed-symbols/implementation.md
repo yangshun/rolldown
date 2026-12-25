@@ -235,5 +235,6 @@ builds emit a chunk no entry loads. The consumer then initializes the canonical 
 
 - [determine-module-exports-kind](../determine-module-exports-kind/implementation.md) — produces `wrap_kind` and `safely_merge_cjs_ns_map`.
 - [module-execution-order](../module-execution-order/implementation.md) — orthogonal; `exec_order` is what `include_statements` uses to walk modules deterministically.
+- [parallel-passes](../parallel-passes/implementation.md) — how the passes around this one split their work into a parallel and a serial part.
 - `crates/rolldown/src/stages/link_stage/wrapping.rs` — populates `wrap_kind` and `wrapper_ref`.
 - `crates/rolldown/src/stages/link_stage/tree_shaking/include_statements.rs` — the consumer of `referenced_symbols`, `side_effect`, and `depended_runtime_helper`.

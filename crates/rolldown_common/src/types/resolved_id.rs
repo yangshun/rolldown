@@ -7,7 +7,8 @@ use rolldown_utils::{
 
 use super::module_id::ModuleId;
 use crate::{
-  ImportAttributes, JsModuleMeta, ModuleDefFormat, PackageJson, side_effects::HookSideEffects,
+  ImportAttributes, JsModuleMeta, ModuleDefFormat, PackageJson, StableModuleId,
+  side_effects::{HookSideEffects, SideEffects},
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -101,9 +102,17 @@ impl ResolvedId {
   /// in a store outside the project, like the global virtual store of pnpm, and the path to that
   /// store differs between machines. A `node_modules` in a parent directory of the cwd, like the
   /// root of a monorepo, keeps the full path, since that path is the same on every machine.
-  pub fn output_debug_id(&self, cwd: impl AsRef<Path>) -> String {
+  ///
+  /// `stable_id` is the stable id of [`Self::id`] for the same cwd, which saves computing most paths
+  /// again. See internal-docs/module-id/implementation.md.
+  pub fn output_debug_id(&self, cwd: impl AsRef<Path>, stable_id: &StableModuleId) -> String {
     self.format_debug_id(|path| {
-      let mut id = stabilize_id(path, cwd.as_ref());
+      // For a path with no suffix, the stable id is this relative path.
+      let mut id = if self.id.is_path() && path == self.id.as_str() {
+        stable_id.as_str().to_string()
+      } else {
+        stabilize_id(path, cwd.as_ref())
+      };
       // An absolute result is a path on another drive or share.
       let outside_cwd = id.starts_with("../") || Path::new(&id).is_absolute();
       let in_parent_node_modules = id.trim_start_matches("../").starts_with("node_modules/");
@@ -143,6 +152,10 @@ impl ResolvedId {
   pub fn package_json_side_effects(&self) -> Option<bool> {
     let package_json = self.package_json.as_ref()?;
     let package_root = package_json.realpath().parent()?;
+    // Only a pattern needs the path of the module.
+    if let SideEffects::Bool(value) = package_json.side_effects.as_ref()? {
+      return Some(*value);
+    }
     let module_path_relative_to_package = self.id.relative_path(package_root);
     package_json.check_side_effects_for(&module_path_relative_to_package.to_string_lossy())
   }
@@ -223,6 +236,7 @@ fn output_debug_id_leaves_out_install_paths_outside_cwd() {
   ] {
     let resolved = ResolvedId { id, ..Default::default() };
     assert_eq!(resolved.debug_id(&cwd), debug_id);
-    assert_eq!(resolved.output_debug_id(&cwd), output_debug_id);
+    let stable_id = resolved.id.stabilize(&cwd);
+    assert_eq!(resolved.output_debug_id(&cwd, &stable_id), output_debug_id);
   }
 }

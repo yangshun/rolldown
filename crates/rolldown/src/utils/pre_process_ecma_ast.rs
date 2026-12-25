@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc};
 use arcstr::ArcStr;
 use oxc::allocator::Allocator;
 use oxc::ast::ast::{
-  BindingPattern, CommentContent, CommentPlacement, ExportSpecifier, Expression, Function,
+  BindingPattern, Comment, CommentContent, CommentPlacement, ExportSpecifier, Expression, Function,
   ImportOrExportKind, ModuleExportName, Program, Statement, VariableDeclarator,
 };
 use oxc::ast::builder::AstBuilder;
@@ -269,7 +269,7 @@ impl PreProcessEcmaAst {
     mut ast: EcmaAst,
     stable_id: &str,
     module_id: &ModuleId,
-    should_warn_on_invalid_annotation: bool,
+    should_warn_on_invalid_annotation: impl FnOnce() -> bool,
     parsed_type: &OxcParseType,
     replace_global_define_config: Option<&GlobalDefineConfig>,
     bundle_options: &NormalizedBundlerOptions,
@@ -309,7 +309,9 @@ impl PreProcessEcmaAst {
     // oxc marks misplaced `PURE` and `NO_SIDE_EFFECTS` comments with their
     // respective `NotApplied` variants when the parser cannot apply them.
     // Aligns with Rollup's `INVALID_ANNOTATION` log code.
-    if should_warn_on_invalid_annotation {
+    if cell.program().comments.iter().any(is_annotation_not_applied)
+      && should_warn_on_invalid_annotation()
+    {
       warnings.extend(invalid_annotation_warnings(cell.program(), &source, resolved_id));
     }
 
@@ -674,21 +676,20 @@ impl<'ast> VisitJsMut<'ast> for ClearNoSideEffects<'_> {
   }
 }
 
+fn is_annotation_not_applied(comment: &Comment) -> bool {
+  matches!(
+    comment.content,
+    CommentContent::PureNotApplied | CommentContent::NoSideEffectsNotApplied
+  )
+}
+
 fn invalid_annotation_warnings(
   program: &Program<'_>,
   source: &ArcStr,
   resolved_id: &str,
 ) -> Vec<BuildDiagnostic> {
-  let not_applied_comments: Vec<_> = program
-    .comments
-    .iter()
-    .filter(|comment| {
-      matches!(
-        comment.content,
-        CommentContent::PureNotApplied | CommentContent::NoSideEffectsNotApplied
-      )
-    })
-    .collect();
+  let not_applied_comments: Vec<_> =
+    program.comments.iter().filter(|comment| is_annotation_not_applied(comment)).collect();
 
   if not_applied_comments.is_empty() {
     return Vec::new();

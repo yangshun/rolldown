@@ -1,4 +1,7 @@
+mod collapse_owned;
+mod encode;
 mod name_table;
+mod parallel;
 mod resolve_sources;
 mod source;
 mod source_joiner;
@@ -8,6 +11,8 @@ use std::borrow::Cow;
 use oxc_sourcemap::{LookupCursor, SourceMapParts, Token};
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
+pub use collapse_owned::collapse_two_sourcemaps_owned;
+pub use encode::sourcemap_to_json_string;
 pub use oxc_sourcemap::{JSONSourceMap, OwnedSourceMap, SourceMapBuilder, SourcemapVisualizer};
 pub use resolve_sources::{resolve_sources_against_module, source_names_module};
 pub use source_joiner::SourceJoiner;
@@ -84,72 +89,6 @@ pub fn collapse_sourcemaps(sourcemap_chain: &[&oxc_sourcemap::SourceMap<'_>]) ->
   let (tokens, names) = remap_chain(sourcemap_chain);
   let (sources, source_contents) = copy_sources(sourcemap_chain[0], None);
   SourceMap::new(None, names, None, sources, source_contents, tokens, None)
-}
-
-/// Collapses `[origin_map, second_map]` while consuming both maps by value so `origin_map`'s
-/// `sources` and `source_contents` and surviving `names` from either map are moved directly
-/// without cloning, while pruning unreferenced/overridden names and deduplicating surviving names.
-pub fn collapse_two_sourcemaps_owned(origin_map: SourceMap, second_map: SourceMap) -> SourceMap {
-  let origin_name_count = origin_map.get_names().len();
-  let second_name_count = second_map.get_names().len();
-  let total_names = origin_name_count + second_name_count;
-  #[expect(clippy::cast_possible_truncation)]
-  let origin_name_count_u32 = origin_name_count as u32;
-  #[expect(clippy::cast_possible_truncation)]
-  let second_name_count_u32 = second_name_count as u32;
-
-  let (tokens, kept_raw_ids) = {
-    let maps = [&origin_map, &second_map];
-    let mut name_interner = NameInterner::new(&maps, total_names);
-    let mut chain = [(origin_map.lookup_cursor(), 0u32, origin_name_count_u32)];
-    let tokens = match (origin_name_count == 0, total_names == 0) {
-      (_, true) => remap_tokens::<false, false>(&second_map, &mut chain, 0, 0, &mut name_interner),
-      (true, false) => remap_tokens::<false, true>(
-        &second_map,
-        &mut chain,
-        0,
-        second_name_count_u32,
-        &mut name_interner,
-      ),
-      (false, false) => remap_tokens::<true, true>(
-        &second_map,
-        &mut chain,
-        origin_name_count_u32,
-        second_name_count_u32,
-        &mut name_interner,
-      ),
-    };
-    (tokens, name_interner.into_kept_raw_ids())
-  };
-
-  let mut origin_parts = origin_map.into_parts();
-  let names = if kept_raw_ids.is_empty() {
-    Vec::new()
-  } else {
-    let mut second_parts = second_map.into_parts();
-    let mut names = Vec::with_capacity(kept_raw_ids.len());
-    for raw_id in kept_raw_ids {
-      let raw_idx = raw_id as usize;
-      // Each `raw_id` in `kept_raw_ids` is strictly distinct, so moving each slot out once is safe.
-      let name = if raw_idx < origin_name_count {
-        std::mem::take(&mut origin_parts.names[raw_idx])
-      } else {
-        std::mem::take(&mut second_parts.names[raw_idx - origin_name_count])
-      };
-      names.push(name);
-    }
-    names
-  };
-
-  SourceMap::new(
-    None,
-    names,
-    None,
-    origin_parts.sources,
-    origin_parts.source_contents,
-    tokens,
-    None,
-  )
 }
 
 /// Like `collapse_sourcemaps`, but keeps only the sources and names that a traced token
@@ -535,10 +474,6 @@ impl<'a, 'm, 'd> NameInterner<'a, 'm, 'd> {
       remaining -= len;
     }
     None
-  }
-
-  fn into_kept_raw_ids(self) -> Vec<u32> {
-    self.kept_raw_ids
   }
 
   fn collect_owned_names(&self) -> Vec<Cow<'static, str>> {

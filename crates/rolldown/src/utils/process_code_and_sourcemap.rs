@@ -8,7 +8,7 @@ use futures::future::{Either, ready};
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use rolldown_common::{NormalizedBundlerOptions, OutputAsset, SourceMapIgnoreList, SourceMapType};
 use rolldown_error::{BuildResult, ResultExt};
-use rolldown_sourcemap::SourceMap;
+use rolldown_sourcemap::{SourceMap, sourcemap_to_json_string};
 use rolldown_std_utils::path_buf_to_slash;
 #[cfg(not(target_family = "wasm"))]
 use rolldown_utils::rayon::IndexedParallelIterator;
@@ -235,9 +235,9 @@ pub fn emit_sourcemap(
   if let Some(sourcemap) = &options.sourcemap {
     match sourcemap {
       SourceMapType::File | SourceMapType::Hidden => {
-        // `to_json_string` reserves up to six times the string bytes of a small map, and this
+        // The serial encoder reserves up to six times the string bytes of a small map, and this
         // string stays alive as the `.map` asset.
-        let mut source = map.to_json_string();
+        let mut source = sourcemap_to_json_string(map);
         source.shrink_to_fit();
         if matches!(sourcemap, SourceMapType::File) {
           process_sourcemap_related_reference(code, |source| {

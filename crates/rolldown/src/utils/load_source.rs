@@ -5,7 +5,7 @@ use rolldown_common::{
   EmittedAsset, ModuleId, ModuleIdx, ModuleType, NormalizedBundlerOptions, ResolvedId,
   SourcemapChainElement, StrOrBytes, WatchPath, side_effects::HookSideEffects,
 };
-use rolldown_fs::FileSystem;
+use rolldown_fs::{FileSystem, FileSystemOs};
 use rolldown_plugin::{HookLoadArgs, PluginDriver, SharedModuleCacheRecorder};
 use rolldown_utils::url::clean_url;
 use rustc_hash::FxHashMap;
@@ -177,10 +177,24 @@ fn get_module_loader_from_file_extension<S: AsRef<str>>(
 }
 
 fn string_from_bytes(bytes: Vec<u8>) -> anyhow::Result<String> {
-  String::from_utf8(bytes).map_err(|_| {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8")
-      .into()
-  })
+  Ok(FileSystemOs::validate_string(bytes)?)
+}
+
+/// Reads the file on this thread when it does not have to wait for the disk, and on the I/O pool
+/// otherwise. See internal-docs/fs-and-io-scaling/design.md.
+async fn read_file<Fs: FileSystem + 'static>(path: &Path, fs: Fs) -> std::io::Result<Vec<u8>> {
+  if let Some(bytes) = fs.read_if_cached(path) {
+    return Ok(bytes);
+  }
+  #[cfg(target_family = "wasm")]
+  {
+    fs.read(path)
+  }
+  #[cfg(not(target_family = "wasm"))]
+  {
+    let path = path.to_path_buf();
+    rolldown_utils::futures::read_on_io_pool(move || fs.read(&path)).await
+  }
 }
 
 async fn read_string<Fs: FileSystem + 'static>(
@@ -188,21 +202,7 @@ async fn read_string<Fs: FileSystem + 'static>(
   fs: Fs,
   preloaded: Option<Vec<u8>>,
 ) -> anyhow::Result<String> {
-  if let Some(bytes) = preloaded {
-    return string_from_bytes(bytes);
-  }
-  #[cfg(not(target_family = "wasm"))]
-  {
-    let id = id.clone();
-    Ok(
-      rolldown_utils::futures::read_on_io_pool(move || fs.read_to_string(Path::new(id.raw_id())))
-        .await?,
-    )
-  }
-  #[cfg(target_family = "wasm")]
-  {
-    Ok(fs.read_to_string(Path::new(id.raw_id()))?)
-  }
+  string_from_bytes(read_bytes(id, fs, preloaded).await?)
 }
 
 async fn read_bytes<Fs: FileSystem + 'static>(
@@ -213,15 +213,7 @@ async fn read_bytes<Fs: FileSystem + 'static>(
   if let Some(bytes) = preloaded {
     return Ok(bytes);
   }
-  #[cfg(target_family = "wasm")]
-  {
-    Ok(fs.read(Path::new(id.raw_id()))?)
-  }
-  #[cfg(not(target_family = "wasm"))]
-  {
-    let id = id.clone();
-    Ok(rolldown_utils::futures::read_on_io_pool(move || fs.read(Path::new(id.raw_id()))).await?)
-  }
+  Ok(read_file(Path::new(id.raw_id()), fs).await?)
 }
 
 async fn read_file_by_module_type<Fs: FileSystem + 'static>(
@@ -230,48 +222,18 @@ async fn read_file_by_module_type<Fs: FileSystem + 'static>(
   fs: Fs,
   preloaded: Option<Vec<u8>>,
 ) -> anyhow::Result<StrOrBytes> {
-  if let Some(bytes) = preloaded.filter(|_| !matches!(ty, ModuleType::Asset)) {
-    return match ty {
-      ModuleType::Base64 | ModuleType::Binary | ModuleType::Dataurl => Ok(StrOrBytes::Bytes(bytes)),
-      _ => Ok(StrOrBytes::Str(string_from_bytes(bytes)?)),
-    };
-  }
-  let path = path.as_ref();
-  match ty {
-    ModuleType::Js
-    | ModuleType::Jsx
-    | ModuleType::Ts
-    | ModuleType::Tsx
-    | ModuleType::Json
-    | ModuleType::Css
-    | ModuleType::Empty
-    | ModuleType::Copy
-    | ModuleType::Custom(_)
-    | ModuleType::Text => Ok(StrOrBytes::Str({
-      #[cfg(target_family = "wasm")]
-      {
-        fs.read_to_string(path)?
-      }
-      #[cfg(not(target_family = "wasm"))]
-      {
-        let path = path.to_path_buf();
-        rolldown_utils::futures::read_on_io_pool(move || fs.read_to_string(&path)).await?
-      }
-    })),
-    ModuleType::Asset => Err(anyhow::format_err!(
+  if matches!(ty, ModuleType::Asset) {
+    Err(anyhow::format_err!(
       "Encountered a module with type `asset` in read_file_by_module_type. \
          Asset modules should be handled by the builtin asset-module plugin."
-    ))?,
-    ModuleType::Base64 | ModuleType::Binary | ModuleType::Dataurl => Ok(StrOrBytes::Bytes({
-      #[cfg(target_family = "wasm")]
-      {
-        fs.read(path)?
-      }
-      #[cfg(not(target_family = "wasm"))]
-      {
-        let path = path.to_path_buf();
-        rolldown_utils::futures::read_on_io_pool(move || fs.read(&path)).await?
-      }
-    })),
+    ))?;
   }
+  let bytes = match preloaded {
+    Some(bytes) => bytes,
+    None => read_file(path.as_ref(), fs).await?,
+  };
+  Ok(match ty {
+    ModuleType::Base64 | ModuleType::Binary | ModuleType::Dataurl => StrOrBytes::Bytes(bytes),
+    _ => StrOrBytes::Str(string_from_bytes(bytes)?),
+  })
 }
