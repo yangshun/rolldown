@@ -1,5 +1,6 @@
 use std::{
-  fmt, io,
+  fmt,
+  io::{self, Write as _},
   path::{Path, PathBuf},
   sync::Arc,
 };
@@ -32,7 +33,28 @@ impl FileSystem for OsFileSystem {
   }
 
   fn write(&self, path: &Path, content: &[u8]) -> io::Result<()> {
-    std::fs::write(path, content)
+    // `std::fs::write` truncates first. On ext4, closing a file that was truncated to nothing and
+    // rewritten starts writing it to disk at once, which makes replacing an output directory
+    // several times slower than creating it. Overwrite the old bytes instead, and cut off the rest.
+    // Devices and pipes have no length, so they are never cut.
+    // See internal-docs/fs-and-io-scaling/implementation.md.
+    if content.is_empty() {
+      return std::fs::write(path, content);
+    }
+    let mut file =
+      std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let old_len = file.metadata()?.len();
+    if let Err(error) = file.write_all(content) {
+      if old_len > 0 {
+        // Do not leave the end of the old file after the part that was written.
+        let _ = file.set_len(0);
+      }
+      return Err(error);
+    }
+    if old_len > content.len() as u64 {
+      file.set_len(content.len() as u64)?;
+    }
+    Ok(())
   }
 
   fn exists(&self, path: &Path) -> bool {
@@ -115,5 +137,29 @@ impl OxcResolverFileSystem for OsFileSystem {
 
   fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
     self.inner.canonicalize(path)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::{FileSystem as _, OsFileSystem, OxcResolverFileSystem as _};
+
+  #[test]
+  fn write_replaces_longer_and_shorter_files() {
+    let dir = std::env::temp_dir().join(format!("rolldown_fs_write_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("out.js");
+    let fs = OsFileSystem::new(false);
+    for content in ["first", "a longer second", "third", "", "last"] {
+      fs.write(&path, content.as_bytes()).unwrap();
+      assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn write_accepts_a_device() {
+    OsFileSystem::new(false).write("/dev/null".as_ref(), b"code").unwrap();
   }
 }
