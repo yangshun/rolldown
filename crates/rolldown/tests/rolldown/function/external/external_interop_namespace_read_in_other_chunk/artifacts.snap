@@ -1,0 +1,133 @@
+---
+source: crates/rolldown_testing/src/integration_test.rs
+---
+# Assets
+
+## lib.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_rolldown_runtime = require("./rolldown-runtime.js");
+const require_lib = require("./lib2.js");
+let external = require("external");
+external = require_rolldown_runtime.__toESM(external);
+require_lib.init_lib();
+Object.defineProperty(exports, "external_ns", {
+	enumerable: true,
+	get: function() {
+		return external;
+	}
+});
+
+```
+
+## lib2.js
+
+```js
+const require_rolldown_runtime = require("./rolldown-runtime.js");
+let external = require("external");
+external = require_rolldown_runtime.__toESM(external);
+// lib.js
+function init_lib() {
+	return (init_lib = require_rolldown_runtime.__esmMin((() => {})))();
+}
+Object.defineProperty(exports, "init_lib", {
+	enumerable: true,
+	get: function() {
+		return init_lib;
+	}
+});
+
+```
+
+## main.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_rolldown_runtime = require("./rolldown-runtime.js");
+const require_lib = require("./lib2.js");
+let external = require("external");
+external = require_rolldown_runtime.__toESM(external);
+// main.js
+var something;
+function init_main() {
+	return (init_main = require_rolldown_runtime.__esmMin((() => {
+		require_lib.init_lib();
+		something = external.something;
+	})))();
+}
+init_main();
+exports.something = something;
+
+```
+
+## rolldown-runtime.js
+
+```js
+// HIDDEN [\0rolldown/runtime.js]
+Object.defineProperty(exports, "__esmMin", {
+	enumerable: true,
+	get: function() {
+		return __esmMin;
+	}
+});
+Object.defineProperty(exports, "__toESM", {
+	enumerable: true,
+	get: function() {
+		return __toESM;
+	}
+});
+
+```
+
+# Variant: [code_splitting: enabled] [preserve_entry_signatures: AllowExtension] [strict_execution_order: false]
+
+## Assets
+
+### initial.js
+
+```js
+// HIDDEN [\0rolldown/runtime.js]
+let external = require("external");
+external = __toESM(external);
+// main.js
+const something = external.something;
+Object.defineProperty(exports, "__toESM", {
+	enumerable: true,
+	get: function() {
+		return __toESM;
+	}
+});
+Object.defineProperty(exports, "something", {
+	enumerable: true,
+	get: function() {
+		return something;
+	}
+});
+
+```
+
+### lib.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_initial = require("./initial.js");
+let external = require("external");
+external = require_initial.__toESM(external);
+Object.defineProperty(exports, "external_ns", {
+	enumerable: true,
+	get: function() {
+		return external;
+	}
+});
+
+```
+
+### main.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_initial = require("./initial.js");
+exports.something = require_initial.something;
+
+```

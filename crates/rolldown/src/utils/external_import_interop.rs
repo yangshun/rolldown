@@ -15,13 +15,6 @@ pub fn specifier_needs_interop(specifier: &Specifier) -> bool {
     || matches!(specifier, Specifier::Literal(name) if name.as_str() == "default")
 }
 
-/// Check if the named imports from an external module need the `__toESM` helper.
-pub fn external_import_needs_interop(
-  named_imports: &[(rolldown_common::ModuleIdx, NamedImport)],
-) -> bool {
-  named_imports.iter().any(|(_, import)| specifier_needs_interop(&import.imported))
-}
-
 /// Check if an import record from a module needs the `__toESM` helper.
 /// Only namespace imports (`import * as foo`) and default imports (`import foo`)
 /// need the `__toESM` helper. Named imports (`import { foo }`) do not need it.
@@ -36,8 +29,8 @@ pub fn import_record_needs_interop(module: &NormalModule, rec_idx: ImportRecordI
 ///
 /// See internal-docs/runtime-helpers/implementation.md.
 ///
-/// [`external_import_needs_interop`] only sees the static imports written by modules that live in
-/// the chunk being rendered. That misses every reference whose importing module was tree-shaken
+/// The `named_imports` of a chunk only hold the static imports written by modules that live in the
+/// chunk being rendered. That misses every reference whose importing module was tree-shaken
 /// away — a re-export shim (`import d from 'external'; export { d }`) is dropped as soon as the
 /// external is side-effect free, yet the `<external_ns>.default` it produced still needs the
 /// wrapper (issue #10069). Callers OR this into their own `named_imports`-derived answer.
@@ -83,8 +76,9 @@ pub fn chunk_recorded_external_interop(
 }
 
 /// Every `__toESM` mode one external needs in one chunk — the single source of truth for
-/// deconflicting (which decides mixed-mode binding names) and for the cjs/iife/umd renderers
-/// (which emit the bindings). Deriving it twice is how they drifted apart: deconflicting filtered
+/// cross-chunk linking (which imports the helper), for deconflicting (which decides mixed-mode
+/// binding names) and for the cjs/iife/umd renderers (which emit the bindings). Deriving it twice is
+/// how they drifted apart: a chunk could call a helper that it did not import, deconflicting filtered
 /// out named-only specifiers and the renderers did not, so a chunk could be planned single-mode and
 /// then rendered `__toESM(mod, 1)` because some *named-only* importer happened to be ESM. That
 /// changes the value a default import sees whenever the CommonJS export declares `__esModule` and
