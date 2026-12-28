@@ -103,7 +103,7 @@ They agree because the wrap arrives through exactly **two channels**, each carry
 
 So the invariant is pairwise, not one source answering both questions. Narrowing a channel's wrap without its edge — or the more tempting inverse, registering `ToEsm` only for imports tree-shaking kept alive — reopens the panic for the cases the other channel does not cover.
 
-An entry chunk can wrap without holding the module that carries the edge. It renders the exports of its entry module, also when `strictExecutionOrder` or a manual group puts that module in another chunk. So `compute_chunk_imports` does not rely on the edges alone: for each external whose symbols a chunk reads, it asks `chunk_external_interop_modes`, as the renderers do, and imports the helper when the chunk wraps (`external_interop_namespace_read_in_other_chunk`).
+An entry facade can render a re-export even when strict execution order or a manual group moves its entry module to another chunk. The module's runtime dependency then belongs to that other chunk. For each external read by the facade, `compute_chunk_imports` asks `chunk_external_interop_modes` whether the renderer will wrap it. The facade needs `__toESM` (`external_interop_namespace_read_in_other_chunk`) or, when a deferred closure loads the same external lazily, `__toESMCached` (`external_cjs_entry_facade`).
 
 Chunks do not exist yet when `patch_module_dependencies` runs, so `is_included` stands in for "will have a chunk". An observer that is not included cannot be attributed to one, and rendering falls back to wrapping every chunk emitting the external — so every referencing module keeps the edge, matching that fallback.
 

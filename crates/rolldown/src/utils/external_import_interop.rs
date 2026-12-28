@@ -75,14 +75,10 @@ pub fn chunk_recorded_external_interop(
     .reduce(ExternalInteropUse::union)
 }
 
-/// Every `__toESM` mode one external needs in one chunk — the single source of truth for
-/// cross-chunk linking (which imports the helper), for deconflicting (which decides mixed-mode
-/// binding names) and for the cjs/iife/umd renderers (which emit the bindings). Deriving it twice is
-/// how they drifted apart: a chunk could call a helper that it did not import, deconflicting filtered
-/// out named-only specifiers and the renderers did not, so a chunk could be planned single-mode and
-/// then rendered `__toESM(mod, 1)` because some *named-only* importer happened to be ESM. That
-/// changes the value a default import sees whenever the CommonJS export declares `__esModule` and
-/// owns a `default`.
+/// Cross-chunk linking, deconflicting and rendering must agree on the interop modes for
+/// each external in a chunk. Otherwise a facade can call a helper it never imported, or a
+/// named-only ESM import can force `__toESM(mod, 1)` and change the value of a default import
+/// when the CommonJS export declares `__esModule` and owns a `default`.
 ///
 /// Combines what the inclusion pass recorded for observers landing in this chunk
 /// ([`chunk_recorded_external_interop`]) with the chunk's own statically-written imports. Only

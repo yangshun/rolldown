@@ -2834,19 +2834,16 @@ impl GenerateStage<'_> {
           {
             continue;
           }
-          // If the symbol from external module and the format is commonjs, we might need to insert runtime
-          // symbol ref `__toESM` if it's being used (for namespace or default imports)
-          // related to https://github.com/rolldown/rolldown/blob/c100a53c6cfc67b4f92e230da072eef8494862ef/crates/rolldown/src/ecmascript/format/cjs.rs?plain=1#L120-L124
-          let import_ref = if self.link_output.module_table[import_ref.owner].is_external() {
+          let owner = &self.link_output.module_table[import_ref.owner];
+          let import_ref = if let Module::External(external) = owner {
             index_chunk_indirect_imports_from_external_modules[chunk_id].insert(import_ref.owner);
             if matches!(self.options.format, OutputFormat::Esm) {
               continue;
             }
 
-            // Ask the same question as the renderers, so a chunk imports the helper that it calls.
-            let external = self.link_output.module_table[import_ref.owner]
-              .as_external()
-              .expect("Should be external module here");
+            // An entry facade can wrap a re-export even when its module is in another
+            // chunk. Use the renderer's decision so named-only reads still skip the helper.
+            // See internal-docs/runtime-helpers/implementation.md.
             if chunk_external_interop_modes(
               self.link_output,
               ChunkAssignments::from_graph(chunk_graph),
@@ -2861,9 +2858,6 @@ impl GenerateStage<'_> {
               continue;
             }
 
-            // Note: `__toESM` might have been referenced during `collect_depended_symbols` for
-            // namespace or default imports from external modules. Named-only imports render as
-            // direct `require()` bindings and must not inherit another chunk's `__toESM`.
             let to_esm_ref = self.link_output.runtime.resolve_symbol(
               if self.link_output.metas[import_ref.owner].has_lazy_namespace_load {
                 "__toESMCached"
@@ -2871,14 +2865,11 @@ impl GenerateStage<'_> {
                 "__toESM"
               },
             );
-            if symbol_chunk_table.chunk_of(to_esm_ref, &self.link_output.symbol_db).is_some() {
-              // __toESM is in a chunk, so it's being used
-              to_esm_ref
-            } else {
-              // __toESM is not being used, so skip this import
-              // This happens when the interop helper was optimized away.
+            if symbol_chunk_table.chunk_of(to_esm_ref, &self.link_output.symbol_db).is_none() {
+              // The helper was optimized away.
               continue;
             }
+            to_esm_ref
           } else {
             import_ref
           };
