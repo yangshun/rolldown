@@ -78,7 +78,7 @@ The factories only define wrappers (`init_*`, `require_*`) and the getter table;
 
 The trap is that the question cannot be answered from the static imports a chunk's own modules carry. `import d from 'external'; export { d }` links the shim's symbol to a `NamespaceAlias`, so tree-shaking follows the alias straight to the external namespace and never enqueues the shim's declaring statement. With a side-effect-free external the shim is dropped entirely, while the `<external_ns>.default` reference it produced survives elsewhere. Deriving `needs_interop` from `chunk.direct_imports_from_external_modules` then answers "no" for a chunk the finalizer still renders `.default` against — a silently wrong bundle (issue #10069).
 
-So the **inclusion pass records it** (`note_external_interop_use`), being the one place that walks the reference _after_ linking resolved it. Three consumers OR that record into their own `named_imports`-derived answer: the cjs renderer, the iife/umd renderer, and the chunk deconflicter's mixed-mode naming — all via `chunk_recorded_external_interop`.
+So the **inclusion pass records it** (`note_external_interop_use`), being the one place that walks the reference _after_ linking resolved it. Four consumers OR that record into their own `named_imports`-derived answer: cross-chunk linking, the cjs renderer, the iife/umd renderer, and the chunk deconflicter's mixed-mode naming — all via `chunk_recorded_external_interop`.
 
 Two things follow from the importer being potentially dead:
 
@@ -102,6 +102,8 @@ They agree because the wrap arrives through exactly **two channels**, each carry
 - **Statically written imports.** `chunk_external_interop_modes` also wraps on the chunk's own `named_imports`, with no liveness filter: a default or namespace import whose binding nothing reads still wraps, and records no observer. The same `specifier_needs_interop` predicate supplies its edge twice over — `reference_needed_symbols` registers `__toESM` against the kept import statement, and `compute_chunk_imports` re-adds the cross-chunk import for any chunk whose direct external imports need interop (`external_interop_dead_default_import_keeps_helper`).
 
 So the invariant is pairwise, not one source answering both questions. Narrowing a channel's wrap without its edge — or the more tempting inverse, registering `ToEsm` only for imports tree-shaking kept alive — reopens the panic for the cases the other channel does not cover.
+
+An entry facade can render a re-export even when strict execution order or a manual group moves its entry module to another chunk. The module's runtime dependency then belongs to that other chunk. For each external read by the facade, `compute_chunk_imports` asks `chunk_external_interop_modes` whether the renderer will wrap it. The facade needs `__toESM` (`external_interop_namespace_read_in_other_chunk`) or, when a deferred closure loads the same external lazily, `__toESMCached` (`external_cjs_entry_facade`).
 
 Chunks do not exist yet when `patch_module_dependencies` runs, so `is_included` stands in for "will have a chunk". An observer that is not included cannot be attributed to one, and rendering falls back to wrapping every chunk emitting the external — so every referencing module keeps the edge, matching that fallback.
 

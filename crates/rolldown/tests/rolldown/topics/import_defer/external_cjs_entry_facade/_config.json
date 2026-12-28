@@ -1,0 +1,16 @@
+{
+  "_comment": "The $initial group moves both entries into one chunk. The facade of other.js still wraps node:path. It must import __toESMCached from the group so the eager and deferred reads share a namespace.",
+  "config": {
+    "input": [
+      { "name": "main", "import": "./main.js" },
+      { "name": "other", "import": "./other.js" }
+    ],
+    "format": "cjs",
+    "external": ["node:path"],
+    "experimental": { "importDefer": true },
+    "codeSplitting": {
+      "groups": [{ "name": "initial", "tags": ["$initial"] }]
+    }
+  },
+  "expectWarning": false
+}

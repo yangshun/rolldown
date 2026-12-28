@@ -1,0 +1,35 @@
+{
+  "_comment": "`main` reads the namespace that `lib` re-exports from the external. With `strictExecutionOrder`, or with the `$initial` group, `lib.js` lives in a common chunk, and the entry chunk of `lib` only renders its exports. That entry chunk binds the external too. Each chunk that calls `__toESM` must import it, or the build panics while it renders the call. `_test.mjs` runs the ES module output of both configurations too.",
+  "config": {
+    "input": [
+      { "name": "main", "import": "./main.js" },
+      { "name": "lib", "import": "./lib.js" }
+    ],
+    "external": ["external"],
+    "format": "cjs",
+    "strictExecutionOrder": true
+  },
+  "configVariants": [
+    {
+      "strictExecutionOrder": false,
+      "preserveEntrySignatures": "allow-extension",
+      "codeSplitting": {
+        "groups": [
+          { "name": "initial", "tags": ["$initial"], "includeDependenciesRecursively": false }
+        ]
+      }
+    },
+    { "_snapshot": false, "format": "esm" },
+    {
+      "_snapshot": false,
+      "format": "esm",
+      "strictExecutionOrder": false,
+      "preserveEntrySignatures": "allow-extension",
+      "codeSplitting": {
+        "groups": [
+          { "name": "initial", "tags": ["$initial"], "includeDependenciesRecursively": false }
+        ]
+      }
+    }
+  ]
+}

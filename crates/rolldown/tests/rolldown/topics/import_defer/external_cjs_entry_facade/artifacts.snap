@@ -1,0 +1,67 @@
+---
+source: crates/rolldown_testing/src/integration_test.rs
+---
+# Assets
+
+## initial.js
+
+```js
+// HIDDEN [\0rolldown/runtime.js]
+let node_path = require("node:path");
+node_path = __toESMCached("node:path", node_path);
+// lazy.js
+var import_node_path;
+function init_lazy() {
+	return (init_lazy = __esmSync((() => {
+		import_node_path = /* @__PURE__ */ __toESMCached("node:path", require("node:path"));
+	})))();
+}
+// main.js
+const lazyNamespace = () => (init_lazy(true), import_node_path);
+const eagerNamespace = node_path;
+Object.defineProperty(exports, "__toESMCached", {
+	enumerable: true,
+	get: function() {
+		return __toESMCached;
+	}
+});
+Object.defineProperty(exports, "eagerNamespace", {
+	enumerable: true,
+	get: function() {
+		return eagerNamespace;
+	}
+});
+Object.defineProperty(exports, "lazyNamespace", {
+	enumerable: true,
+	get: function() {
+		return lazyNamespace;
+	}
+});
+
+```
+
+## main.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_initial = require("./initial.js");
+exports.eagerNamespace = require_initial.eagerNamespace;
+exports.lazyNamespace = require_initial.lazyNamespace;
+
+```
+
+## other.js
+
+```js
+Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
+const require_initial = require("./initial.js");
+let node_path = require("node:path");
+node_path = require_initial.__toESMCached("node:path", node_path);
+Object.defineProperty(exports, "ns", {
+	enumerable: true,
+	get: function() {
+		return node_path;
+	}
+});
+
+```
